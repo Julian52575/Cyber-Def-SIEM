@@ -443,7 +443,7 @@ config/, flogs/, state/   written when run with --path . (git-ignored)
 tests/         pytest suite
 docs/          ADR, audit, server inventory
 .githooks/     local git hooks
-.sast/         Semgrep scan script and its notes
+.sast/         SAST scripts, settings and notes (Semgrep, SonarQube)
 .github/       CI workflows, issue/PR templates, rulesets
 ```
 

@@ -1,7 +1,8 @@
 # `.sast/`: Static Application Security Testing
 
 [`ci-sast.yml`](../.github/workflows/ci-sast.yml) runs CodeQL and Semgrep on every ready PR and
-push to `main`. Drafts and fork PRs are skipped. CodeQL is set up in the workflow itself;
+push to `main`, and SonarQube Cloud once [its token is set](#sonarqube-cloud). Drafts and fork
+PRs are skipped. CodeQL is set up in the workflow itself;
 Semgrep runs through [`bin/semgrep.py`](bin/semgrep.py), in CI and locally.
 
 ## Semgrep
@@ -22,6 +23,22 @@ just check-sast-report   # print the last report, and whether it is still curren
 
 To make SAST block merges, add `ci-sast-required` to `required_status_checks` in
 `.github/rulesets/main.json`.
+
+## SonarQube Cloud
+
+Tracks bugs, code smells and duplication over time, with a Quality Gate on new code. It is
+skipped until the `SONARQUBE_TOKEN` secret exists. To set it up:
+
+1. Log in to <https://sonarcloud.io> with GitHub and import this repository.
+2. In the project, open *Administration > Analysis Method* and turn **Automatic Analysis off**:
+   it conflicts with the CI scan.
+3. Check that the organization and project keys match
+   [`sonar-project.properties`](sonar-project.properties).
+4. Create a token in SonarQube Cloud, then store it: `gh secret set SONARQUBE_TOKEN`.
+
+Let one run land on `main` before relying on the results of a PR. The result is in the run
+summary and the `sonarqube-results` artifact. Coverage is not sent: SonarQube only imports
+reports, and the workflow does not generate one.
 
 ## False positives
 
