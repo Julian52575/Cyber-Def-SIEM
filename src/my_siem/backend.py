@@ -12,11 +12,12 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import IO, Any
 
 from my_siem.clock import hour_start
-from my_siem.config import AUTO, JOURNALD, Config, Layout, to_json
+from my_siem.config import AUTO, JOURNALD, LISTEN_ADDRESS, Config, Layout, to_json
 from my_siem.detect import Detector
 from my_siem.entry import Entry
 from my_siem.flogs.files import MB, SETTLE, FlogStore, list_flogs, read_raw
@@ -44,6 +45,9 @@ IDLE = 1.0
 SAVE_EVERY = 5.0
 AUDITD_EVERY = 10.0
 RESTART_FRONTEND = 5.0
+# A frontend that misses this many checks in a row hangs. It also gets that long to start.
+CHECK_FRONTEND = 10.0
+MAX_MISSED = 3
 # Files written this long before the last save may hold what was read after it.
 SAVE_MARGIN = 10.0
 DAY = 86400.0
@@ -473,22 +477,57 @@ def _warn(message: str) -> None:
 class Frontend:
     """Keeps the frontend process running next to the backend."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, port: int, hosts: tuple[str, ...]) -> None:
         program = [sys.executable]
         if not getattr(sys, "frozen", False):
             program += ["-m", "my_siem.main"]
         self._command = [*program, "frontend", "--path", str(root), "--child"]
         self._process: subprocess.Popen[bytes] | None = None
         self._start_at = 0.0
+        self._port = port
+        # The page refuses other hosts. A pattern is refused too, which is still an answer.
+        self._host = hosts[0] if hosts else LISTEN_ADDRESS
+        self._check: threading.Thread | None = None
+        self._check_at = 0.0
+        self._missed = 0
 
     def watch(self) -> None:
+        now = time.monotonic()
         if self._process is not None and self._process.poll() is not None:
             _warn(f"the frontend stopped (exit {self._process.returncode})")
             self._process = None
-            self._start_at = time.monotonic() + RESTART_FRONTEND
-        if self._process is None and time.monotonic() >= self._start_at:
-            # It stops when this pipe closes, however the backend ends.
-            self._process = subprocess.Popen(self._command, stdin=subprocess.PIPE)
+            self._start_at = now + RESTART_FRONTEND
+        if self._process is None:
+            if now >= self._start_at:
+                # It stops when this pipe closes, however the backend ends.
+                self._process = subprocess.Popen(self._command, stdin=subprocess.PIPE)
+                self._missed = 0
+                self._check_at = now + CHECK_FRONTEND
+        elif self._missed >= MAX_MISSED:
+            _warn("the frontend does not answer, killing it")
+            # Not SIGTERM: a process that hangs may never handle it.
+            self._process.kill()
+            self._process.wait()
+        elif now >= self._check_at and not (self._check and self._check.is_alive()):
+            self._check_at = now + CHECK_FRONTEND
+            # In a thread: waiting for the answer must not delay the entries.
+            self._check = threading.Thread(
+                target=self._ask, args=(self._process,), daemon=True
+            )
+            self._check.start()
+
+    def _ask(self, process: subprocess.Popen[bytes]) -> None:
+        connection = HTTPConnection(LISTEN_ADDRESS, self._port, timeout=CHECK_FRONTEND)
+        try:
+            connection.request("GET", "/healthz", headers={"Host": self._host})
+            connection.getresponse()
+            missed = 0
+        except (OSError, HTTPException):
+            missed = self._missed + 1
+        finally:
+            connection.close()
+        if process is self._process:  # not one restarted meanwhile
+            self._missed = missed
 
     def stop(self) -> None:
         if self._process is not None:
@@ -501,7 +540,7 @@ class Frontend:
 
 def run(layout: Layout, config: Config, gid: int | None, stop: threading.Event) -> None:
     backend = Backend(layout, config, gid)
-    frontend = Frontend(layout.root)
+    frontend = Frontend(layout.root, config.port, config.allowed_hosts)
     backend.start()
     try:
         while not stop.is_set():

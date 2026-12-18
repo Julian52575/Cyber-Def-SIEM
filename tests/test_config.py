@@ -50,6 +50,7 @@ def test_partial_sections_keep_their_other_defaults(tmp_path: Path) -> None:
         [],
         {"port": "80"},
         {"port": True},
+        {"port": 0},
         {"port": 70000},
         {"ssh": {"window": 0}},
         {"ssh": {"allowed_users": "bob"}},

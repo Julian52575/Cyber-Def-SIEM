@@ -197,7 +197,7 @@ class Config:
     packet: PacketConfig = field(default_factory=PacketConfig)
 
     def __post_init__(self) -> None:
-        if not 0 <= self.port <= 65535:
+        if not 1 <= self.port <= 65535:
             raise ValueError(f"invalid port: {self.port}")
         _positive(self, "flog_max_mb", "flog_keep_mb")
         if self.flog_keep_mb > self.flog_max_mb:

@@ -14,7 +14,8 @@ How the code is organised. For the architecture chart, usage and config keys, se
 
 The backend is one loop in one thread, about once a second when idle (`Backend.step`). Only
 the packet capture and the journald reader have their own threads, and hand their results
-over through a queue. Nothing else is shared, so there are no locks.
+over through a queue. The check that the frontend still answers also runs in a thread, which
+only sets a counter. Nothing else is shared, so there are no locks.
 
 ## Modules
 

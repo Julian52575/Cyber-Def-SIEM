@@ -70,6 +70,7 @@ flowchart LR
 | When | Then |
 | ---- | ---- |
 | The frontend stops or crashes | The backend keeps recording, and starts it again after about 5 seconds |
+| The frontend hangs | The same, once it missed 3 checks in a row: the backend asks it for `/healthz` every 10 seconds |
 | The backend stops, even killed with `kill -9` | The frontend stops too, so nothing keeps the port |
 | A second backend starts on the same folder | It stops with an error: only one may write |
 | The siem is not started as root | Both processes run as the current user |
