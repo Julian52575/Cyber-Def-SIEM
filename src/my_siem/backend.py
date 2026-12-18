@@ -1,0 +1,513 @@
+"""The backend process: reads every source, and is the only one to write the flogs."""
+
+import fcntl
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import IO, Any
+
+from my_siem.clock import hour_start
+from my_siem.config import AUTO, JOURNALD, Config, Layout, to_json
+from my_siem.detect import Detector
+from my_siem.entry import Entry
+from my_siem.flogs.files import MB, SETTLE, FlogStore, list_flogs, read_raw
+from my_siem.flogs.migrate import Claims, migrate
+from my_siem.flogs.record import ALERT, POSITION, Record, at_of, fragment
+from my_siem.flogs.search import Query, Searcher
+from my_siem.metrics import METRICS
+from my_siem.sources.access_log import AccessParser, resolve_access_log
+from my_siem.sources.audit import AuditdWatch, AuditParser
+from my_siem.sources.auth import AuthParser, SshConnections
+from my_siem.sources.journal import AUTH, KERNEL, Journal
+from my_siem.sources.journal import Entry as JournalEntry
+from my_siem.sources.kern import parse_kernel
+from my_siem.sources.packets import Capture
+from my_siem.sources.syslog import Message, parse_line
+from my_siem.sources.tail import Line, LogFile
+from my_siem.state import State, write_json
+from my_siem.version import VERSION
+
+AUTH_LOG = Path("/var/log/auth.log")
+KERN_LOG = Path("/var/log/kern.log")
+# Lines read from one source before the others, and the packets, get their turn.
+BATCH = 2000
+IDLE = 1.0
+SAVE_EVERY = 5.0
+AUDITD_EVERY = 10.0
+RESTART_FRONTEND = 5.0
+# Files written this long before the last save may hold what was read after it.
+SAVE_MARGIN = 10.0
+DAY = 86400.0
+LOGIN_SEARCH = 30 * DAY
+
+_POSITION = re.compile(rb'"siem\.source\.position":"([^"]+)"')
+_EVENT = re.compile(rb'"event_name":"([^"]+)"')
+
+type Parsed = list[tuple[str, Entry]]
+
+
+@dataclass
+class _Feed:
+    name: str
+    source: LogFile | Journal
+    parse: Callable[[Any], Parsed]
+    path: str
+
+
+def _journald_available() -> bool:
+    return shutil.which("journalctl") is not None and any(
+        Path(p).is_dir() for p in ("/run/log/journal", "/var/log/journal")
+    )
+
+
+def _source(
+    setting: str,
+    default: Path,
+    matches: tuple[str, ...],
+    saved: Any,
+    clock: Callable[[], float],
+) -> LogFile | Journal:
+    if setting == JOURNALD or (
+        setting == AUTO and not default.exists() and _journald_available()
+    ):
+        return Journal(matches, saved)
+    return LogFile(default if setting == AUTO else Path(setting), saved, clock)
+
+
+class Backend:
+    def __init__(
+        self,
+        layout: Layout,
+        config: Config,
+        gid: int | None = None,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.layout = layout
+        self.config = config
+        self._gid = gid
+        self._clock = clock
+        self._started = clock()
+        self.store = FlogStore(
+            layout.flogs, config.flog_max_mb * MB, config.flog_keep_mb * MB, gid
+        )
+        layout.state.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = self._take_lock()
+        try:
+            self.state = State.load(layout.state)
+        except (OSError, ValueError, KeyError, TypeError) as e:
+            # Every flog is then checked, so nothing is lost but the counts.
+            _warn(f"reading the sources again from the start: {e}")
+            self.state = State()
+        self._resumed = bool(self.state.sources)
+        self._searcher = Searcher(layout.flogs)
+        self.detector = Detector(config)
+        self._connections = SshConnections(self._find_login)
+        self._auth = AuthParser(config.user_activity.login_services, self._connections)
+        self._access = AccessParser()
+        self._audit = AuditParser()
+        self._feeds = self._make_feeds()
+        self._capture = Capture(config.packet)
+        self._auditd = AuditdWatch()
+        self.auditd_running = self._auditd.running()
+        # What the last run wrote after its last save: not to be written again.
+        self._seen = self._written_since_save()
+        self._warm_up()
+        self._batch: defaultdict[str, list[Record]] = defaultdict(list)
+        self._migration: Iterator[list[tuple[str, Entry]]] | None = migrate(
+            layout.prototype_logs, self.state.migration.setdefault("files", {})
+        )
+        # Only a siem that already read the logs can have what the prototype has.
+        self._own = Claims(layout.flogs, migrated=False) if self._resumed else None
+        self._migrated = Claims(layout.flogs, migrated=True)
+        self._dirty = True
+        self._caught_up = False
+        self._error: str | None = None
+        self._next_save = self._next_auditd = 0.0
+        self._swept: int | None = None
+        self._cpu = (time.monotonic(), time.process_time())
+        self._cpu_percent = 0.0
+
+    def _take_lock(self) -> IO[str]:
+        lock = self.layout.lock.open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            lock.close()
+            raise RuntimeError(
+                f"another backend already writes to {self.layout.root}"
+            ) from None
+        return lock
+
+    # --- sources --------------------------------------------------------------
+
+    def _make_feeds(self) -> list[_Feed]:
+        cfg, saved = self.config.sources, self.state.sources
+        access = resolve_access_log(cfg.access_log)
+        feeds = [
+            # First: audit.log entries are compared to the sudo commands of auth.log.
+            _Feed(
+                "auth_log",
+                _source(
+                    cfg.auth_log, AUTH_LOG, AUTH, saved.get("auth_log"), self._clock
+                ),
+                self._parse_auth,
+                cfg.auth_log if cfg.auth_log != AUTO else str(AUTH_LOG),
+            ),
+            _Feed(
+                "access_log",
+                LogFile(access, saved.get("access_log"), self._clock),
+                lambda x: [(x.position, e) for e in self._access.parse(x.text)],
+                str(access),
+            ),
+            _Feed(
+                "audit_log",
+                LogFile(Path(cfg.audit_log), saved.get("audit_log"), self._clock),
+                lambda x: self._audit.parse(x.text, x.position),
+                cfg.audit_log,
+            ),
+            _Feed(
+                "kern_log",
+                _source(
+                    cfg.kern_log, KERN_LOG, KERNEL, saved.get("kern_log"), self._clock
+                ),
+                self._parse_kern,
+                cfg.kern_log if cfg.kern_log != AUTO else str(KERN_LOG),
+            ),
+        ]
+        return feeds
+
+    def _message(self, x: Line | JournalEntry) -> Message | None:
+        if isinstance(x, JournalEntry):
+            return x.message
+        return parse_line(x.text, self._clock())
+
+    def _parse_auth(self, x: Line | JournalEntry) -> Parsed:
+        message = self._message(x)
+        entries = self._auth.parse(message) if message else []
+        for _, r in entries:
+            if r["event_name"] == "siem.user.command":
+                a = r["attributes"]
+                self._audit.sudo_command(
+                    a["user.name"], a["process.command_line"], at_of(r)
+                )
+        return [(x.position, e) for e in entries]
+
+    def _parse_kern(self, x: Line | JournalEntry) -> Parsed:
+        message = self._message(x)
+        return [(x.position, e) for e in parse_kernel(message)] if message else []
+
+    # --- resuming -------------------------------------------------------------
+
+    def _read_before(self, position: str) -> bool:
+        """Whether the saved state counts this position as read."""
+        gen, _, offset = position.rpartition(":")
+        for saved in self.state.sources.values():
+            end = saved.get("offsets", {}).get(gen)
+            if end is not None:
+                return int(offset) < end
+        return False
+
+    def _written_since_save(self) -> set[tuple[str, str]]:
+        seen = set()
+        since = self.state.saved_at - SAVE_MARGIN
+        for metric in METRICS:
+            for f in list_flogs(self.layout.flogs, metric):
+                if f.path.stat().st_mtime < since:
+                    continue
+                for line in read_raw(f.path):
+                    position, name = _POSITION.search(line), _EVENT.search(line)
+                    if position is None or name is None:
+                        continue
+                    where = position[1].decode()
+                    if where.startswith("journal:") or not self._read_before(where):
+                        seen.add((name[1].decode(), where))
+        return seen
+
+    def _warm_up(self) -> None:
+        """Bring the detectors and ssh connections back to where the last run left them."""
+        if not self._resumed:
+            return
+        cfg = self.config
+        spans = {
+            "ssh": max(cfg.ssh.bruteforce_memory, DAY),
+            "http": cfg.http.window,
+            "https": cfg.http.window,
+            "user": cfg.user_activity.failed_passwords_window,
+            "packet": cfg.packet.window,
+        }
+        records = []
+        for metric, span in spans.items():
+            since = self.state.saved_at - span
+            for f in list_flogs(self.layout.flogs, metric, since):
+                for line in read_raw(f.path):
+                    r = json.loads(line)
+                    position = r["attributes"].get(POSITION, "")
+                    if at_of(r) >= since and (r["event_name"], position) not in (
+                        self._seen
+                    ):
+                        records.append(r)
+        for r in sorted(records, key=lambda r: str(r["timestamp"])):
+            self._connections.learn(r)
+            self.detector.feed(r)
+
+    def _find_login(self, pid: int, user: str, at: float) -> Record | None:
+        """The login a session entry belongs to, when it is older than what is in memory."""
+        if not self._resumed:
+            return None
+        groups = (
+            (fragment("event_name", "siem.ssh.login_success"),),
+            (fragment("process.pid", pid) + b",", fragment("process.pid", pid) + b"}"),
+            (fragment("user.name", user),),
+        )
+        query = Query(at - LOGIN_SEARCH, at + 1, groups)
+        rows = self._searcher.search(["ssh"], query, limit=1).rows
+        return rows[0][1] if rows else None
+
+    # --- one turn -------------------------------------------------------------
+
+    def step(self) -> bool:
+        """Read what is new and write it; whether there is more to read right now."""
+        if not self._flush():
+            return False
+        more = False
+        packets = self._capture.drain(BATCH)
+        for record in packets:
+            self._take(Entry("packet", record), None)
+        more |= len(packets) == BATCH
+        if self._migration is not None:
+            more |= self._migrate(self._migration)
+        else:
+            more |= self._read_feeds()
+        self._flush()
+        self._periodic(more)
+        return more
+
+    def _migrate(self, batches: Iterator[list[tuple[str, Entry]]]) -> bool:
+        migration = self.state.migration
+        batch = next(batches, None)
+        if batch is None:
+            self._migration = self._own = None
+            return True  # the sources were waiting for it
+        for position, entry in batch:
+            metric, r = entry
+            if (
+                self._own is not None
+                and metric in {"ssh", "http"}
+                and self._own.claim(metric, r)
+            ):
+                continue
+            r["attributes"][POSITION] = position
+            migration["until"] = max(migration.get("until", 0.0), at_of(r))
+            self._keep(entry)
+        return True
+
+    def _read_feeds(self) -> bool:
+        for feed in self._feeds:
+            lines = feed.source.read(BATCH)
+            for line in lines:
+                for position, entry in feed.parse(line):
+                    self._take_from(feed.source, position, entry)
+            if feed.name == "audit_log":
+                for position, entry in self._audit.flush():
+                    self._take_from(feed.source, position, entry)
+            self._dirty |= bool(lines)
+            if len(lines) == BATCH:
+                return True  # in order: catch up with this one before the next
+            tampered = feed.source.check()
+            if tampered is not None:
+                self._keep(self.detector.tampered(feed.path, tampered, self._clock()))
+        if not self._caught_up:
+            self._caught_up = True
+            self._seen.clear()
+            self.store.compress_closed()
+            self._next_save = 0.0  # the pages say it is catching up until then
+        return False
+
+    def _take_from(
+        self, source: LogFile | Journal, position: str, entry: Entry
+    ) -> None:
+        at = at_of(entry.record)
+        if source.skip_until is not None and at <= source.skip_until:
+            return
+        source.last_at = max(at, source.last_at or 0.0)
+        self._take(entry, position)
+
+    def _take(self, entry: Entry, position: str | None) -> None:
+        for metric, r in (entry, *self.detector.feed(entry.record)):
+            if position is not None:
+                r["attributes"][POSITION] = position
+                if metric in {"ssh", "http"} and self._is_migrated(metric, r):
+                    continue
+            self._keep(Entry(metric, r))
+
+    def _is_migrated(self, metric: str, r: Record) -> bool:
+        until = self.state.migration.get("until", 0.0)
+        if at_of(r) > until + 60:
+            return False
+        return self._migrated.claim(metric, r)
+
+    def _keep(self, entry: Entry) -> None:
+        metric, r = entry
+        name = r["event_name"]
+        keys = [name, "alerts"] if name.startswith(ALERT) else [name]
+        self.state.counts[metric].add(keys, at_of(r), self._clock())
+        self._dirty = True
+        if (name, r["attributes"].get(POSITION)) not in self._seen:
+            self._batch[metric].append(r)
+
+    def _flush(self) -> bool:
+        """Write the batch. On failure (disk full...) it waits, and so do the sources."""
+        now = self._clock()
+        try:
+            for metric, records in self._batch.items():
+                if records:
+                    self.store.write(metric, records, now)
+                    if self.store.bytes[metric] > self.store.max_bytes:
+                        self.store.trim(metric, now)
+        except OSError as e:
+            if self._error is None:
+                _warn(f"cannot write the flogs, trying again: {e}")
+            self._error = str(e)
+            self._write_status()
+            return False
+        self._error = None
+        return True
+
+    def _periodic(self, busy: bool) -> None:
+        now = self._clock()
+        if now >= self._next_auditd:
+            self._next_auditd = now + AUDITD_EVERY
+            self.auditd_running = self._auditd.running()
+        # Not while catching up, which fills closed hours.
+        hour = hour_start(now - SETTLE)
+        if not busy and hour != self._swept:
+            self._swept = hour
+            try:
+                self.store.sweep(list(METRICS), now)
+            except OSError as e:
+                _warn(f"cannot compress or delete flogs: {e}")
+        if now >= self._next_save and not self._audit.pending:
+            self._next_save = now + SAVE_EVERY
+            self.save()
+            self._write_status()
+
+    def save(self) -> None:
+        """Only once everything read is written: the state says where to resume."""
+        if self._dirty and not any(self._batch.values()):
+            if self._migration is None:
+                for feed in self._feeds:
+                    self.state.sources[feed.name] = feed.source.state()
+            try:
+                self.state.save(self.layout.state, self._clock(), self._gid)
+                self._dirty = False
+            except OSError as e:
+                _warn(f"cannot save {self.layout.state}: {e}")
+
+    def status(self) -> dict[str, Any]:
+        wall, cpu = time.monotonic(), time.process_time()
+        if wall - self._cpu[0] >= 1:
+            self._cpu_percent = 100 * (cpu - self._cpu[1]) / (wall - self._cpu[0])
+            self._cpu = (wall, cpu)
+        sources = {f.name: f.source.status() for f in self._feeds}
+        sources["packets"] = self._capture.status()
+        if not self.auditd_running:
+            sources["audit_log"] = ("off", "auditd is not running")
+        if self._error is not None:
+            sources["flogs"] = ("failed", self._error)
+        activity = "running"
+        if self._migration is not None:
+            activity = "taking over the prototype's logs"
+        elif not self._caught_up:
+            activity = "catching up with the system logs"
+        return {
+            "version": VERSION,
+            "pid": os.getpid(),
+            "at": self._clock(),
+            "started_at": self._started,
+            "activity": activity,
+            "cpu_percent": round(self._cpu_percent, 2),
+            "flog_bytes": {m: self.store.bytes[m] for m in METRICS},
+            "auditd": self.auditd_running,
+            "access_log_scheme": self._access.has_scheme,
+            "sources": {
+                name: {"status": status, "detail": detail}
+                for name, (status, detail) in sources.items()
+            },
+            "config": to_json(self.config),
+        }
+
+    def _write_status(self) -> None:
+        try:
+            write_json(self.layout.status, self.status(), self._gid)
+        except OSError as e:
+            _warn(f"cannot save {self.layout.status}: {e}")
+
+    def start(self) -> None:
+        self._capture.start()
+        self._write_status()
+
+    def close(self) -> None:
+        for position, entry in self._audit.flush(force=True):
+            self._take(entry, position)
+        self._flush()
+        self.save()
+        self._write_status()
+        for feed in self._feeds:
+            feed.source.close()
+        self._lock.close()
+
+
+def _warn(message: str) -> None:
+    print(f"my_siem: warning: {message}", file=sys.stderr, flush=True)
+
+
+class Frontend:
+    """Keeps the frontend process running next to the backend."""
+
+    def __init__(self, root: Path) -> None:
+        program = [sys.executable]
+        if not getattr(sys, "frozen", False):
+            program += ["-m", "my_siem.main"]
+        self._command = [*program, "frontend", "--path", str(root), "--child"]
+        self._process: subprocess.Popen[bytes] | None = None
+        self._start_at = 0.0
+
+    def watch(self) -> None:
+        if self._process is not None and self._process.poll() is not None:
+            _warn(f"the frontend stopped (exit {self._process.returncode})")
+            self._process = None
+            self._start_at = time.monotonic() + RESTART_FRONTEND
+        if self._process is None and time.monotonic() >= self._start_at:
+            # It stops when this pipe closes, however the backend ends.
+            self._process = subprocess.Popen(self._command, stdin=subprocess.PIPE)
+
+    def stop(self) -> None:
+        if self._process is not None:
+            self._process.terminate()
+            try:
+                self._process.wait(5)
+            except subprocess.TimeoutExpired:
+                self._process.kill()
+
+
+def run(layout: Layout, config: Config, gid: int | None, stop: threading.Event) -> None:
+    backend = Backend(layout, config, gid)
+    frontend = Frontend(layout.root)
+    backend.start()
+    try:
+        while not stop.is_set():
+            frontend.watch()
+            if not backend.step():
+                stop.wait(IDLE)
+    finally:
+        frontend.stop()
+        backend.close()

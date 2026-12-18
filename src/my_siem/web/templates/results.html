@@ -1,0 +1,42 @@
+{% from "chart.html" import line_chart %}
+{% from "notices.html" import show %}
+{{ show(notices, root) }}
+{% if chart %}{{ line_chart(chart) }}{% endif %}
+<section class="card"{% if disabled %} data-disabled{% endif %} aria-labelledby="results-title">
+  <h2 id="results-title">{{ "Alerts" if view == "alerts" else "Entries" }}</h2>
+  <p class="muted" id="results-summary">
+    {%- if disabled %}Disabled.
+    {%- elif rows %}{{ first }} to {{ last }}, newest first. {{ f.describe() }}, as of {{ updated }}.
+    {%- else %}Nothing found. {{ f.describe() }}, as of {{ updated }}.{% endif -%}
+  </p>
+  {% if reached %}
+  <p class="notice">The search is wide and stopped at {{ reached }}. <a href="{{ root }}{{ f.section }}/{{ view }}?{{ older }}">Search further back</a>, or narrow the filters.</p>
+  {% endif %}
+  {# Focusable, so the keyboard can scroll a table wider than the screen. #}
+  <div class="table" tabindex="0" role="region" aria-label="{{ "Alerts" if view == "alerts" else "Entries" }} table"{% if disabled %} inert{% endif %}>
+    <table aria-describedby="results-summary">
+      <thead><tr><th scope="col">Time</th>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">Linked entries</th></tr></thead>
+      <tbody>
+        {% for r in rows %}
+        <tr>
+          <td><time datetime="{{ r.at }}">{{ r.time }}</time></td>
+          {% if r.alert %}
+          {% for c in r.before %}<td>{{ c.text }}</td>{% endfor %}
+          <td class="severity-cell"><span class="severity severity-{{ "high" if r.severity >= 9 else "medium" if r.severity >= 4 else "low" }}">{{ r.severity }}/10</span> <span class="muted">{{ r.meaning }}</span></td>
+          <td>{{ r.alert }} <button type="button" popovertarget="alert-{{ r.alert }}" aria-haspopup="dialog" aria-label="Details of {{ r.alert }}">Details</button></td>
+          {% endif %}
+          {% for c in r.cells %}<td{% if c.wrap %} class="wrap"{% endif %}>{{ c.text }}</td>{% endfor %}
+          <td>{% if r.event %}<a href="{{ root }}overview/logs?{{ event_url(r.event) }}" aria-label="Same event: {{ r.event }}">Same event</a>{% else %}–{% endif %}</td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% if f.page > 1 or more %}
+  <nav class="pages" aria-label="Pages">
+    {% if f.page > 1 %}<a class="button" href="{{ root }}{{ f.section }}/{{ view }}?{{ f.url(page=(f.page - 1) | string) }}">Newer</a>{% endif %}
+    <span>Page {{ f.page }}</span>
+    {% if more %}<a class="button" href="{{ root }}{{ f.section }}/{{ view }}?{{ f.url(page=(f.page + 1) | string) }}">Older</a>{% endif %}
+  </nav>
+  {% endif %}
+</section>

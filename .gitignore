@@ -23,8 +23,10 @@ result-*
 # Runtime config auto written
 /config/
 
-# Runtime logs written by `my_siem --path .`
+# Runtime files written by `my_siem --path .`
 /logs/
+/flogs/
+/state/
 
 # Local course material, never pushed
 no_push/

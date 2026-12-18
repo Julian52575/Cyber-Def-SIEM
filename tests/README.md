@@ -1,25 +1,42 @@
 # Tests
 
 Tests use [pytest](https://docs.pytest.org/). Run them with `just check-test`.
-To run only some of them: `uv run pytest tests/test_dummy.py`, or `uv run pytest -k add`.
+To run only some of them: `uv run pytest tests/test_detect.py`, or `uv run pytest -k sudo`.
 
 ## Writing a test
 
-1. Create a file named `test_<module>.py` in `tests/`, one per module under test.
+1. Create a file named `test_<module>.py` in `tests/`, one per area under test.
 2. Import from the installed package: `from my_siem.<module> import <name>`.
    Never import from `src.` or change `sys.path`.
 3. Write functions named `test_<behaviour>` that use a plain `assert`.
 
 ```python
-from my_siem.dummy import add
+from my_siem.config import parse_ports
 
 
-def test_add() -> None:
-    assert add(2, 3) == 5
+def test_parses_port_ranges() -> None:
+    assert parse_ports("22,221-222") == {22, 221, 222}
 ```
 
 pytest only collects files matching `test_*.py` and functions matching `test_*`;
 anything else is silently ignored.
+
+## Running the whole backend
+
+The `siem` fixture (`tests/conftest.py`) is a siem in a temporary folder, with its own logs
+and its own clock. Write lines, start it, and look at the flogs:
+
+```python
+def test_an_invalid_user_is_logged(siem: Siem) -> None:
+    siem.append(
+        "auth.log", syslog(NOW, "sshd[1]", "Invalid user x from 10.0.0.5 port 1")
+    )
+    siem.start()
+    assert siem.names() == ["siem.ssh.invalid_user"]
+```
+
+`siem.restart()` stops and starts it again, `siem.crash()` stops it without saving, and
+`siem.clock.now += 60` moves time: never `sleep`.
 
 ## Useful patterns
 

@@ -1,6 +1,91 @@
 # Siem
 
-Security Information and Event Management, built in Python on top of [Scapy](https://scapy.net/).
+Security Information and Event Management: it turns a Linux host's system logs and network
+traffic into entries and alerts that can be searched from one webpage. Its requirements are
+in the [ADR](docs/adr/siem.md), and how the code meets them in the
+[audit](docs/siem-audit.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph host["Host, only read"]
+        auth["auth.log<br/>(or journald)"]
+        access["access.log<br/>(nginx, Apache)"]
+        audit["audit.log<br/>(auditd)"]
+        kern["kern.log<br/>(or journald)"]
+        net["Network traffic<br/>(ssh, http, https ports)"]
+        old["Prototype logs<br/>(logs/*.jsonl)"]
+    end
+
+    subgraph backend["Backend process (root): the only writer"]
+        follow["Follow the logs,<br/>rotated copies included"]
+        capture["Capture packets<br/>(Scapy)"]
+        migrate["Migrate once"]
+        convert["Convert to entries"]
+        detect["Detect alerts"]
+        store["Write, compress,<br/>free space"]
+    end
+
+    subgraph disk["/etc/my_siem (group: read)"]
+        flogs[("flogs/<br/>metric / date / hour")]
+        state[("state/<br/>positions, counts, status")]
+    end
+
+    subgraph frontend["Frontend process (my_siem user): read-only"]
+        search["Search and filter"]
+        pages["Pages and JSON<br/>127.0.0.1:8080"]
+    end
+
+    proxy["Proxy<br/>(login)"]
+    user(["User"])
+
+    auth & access & audit & kern --> follow --> convert
+    net --> capture --> convert
+    old --> migrate --> store
+    convert --> detect --> store
+    convert --> store
+    store --> flogs & state
+    flogs --> search --> pages
+    state --> pages
+    pages --> proxy --> user
+    backend -. "starts, and restarts if it stops" .-> frontend
+```
+
+- The **backend** reads the host's logs, converts each line into an entry of a *metric*,
+  raises the alerts, and writes both as *flogs* (formatted logs). It is the only writer.
+- The **frontend** serves the webpage. It runs as an unprivileged user that can read the
+  flogs but not change them, so a flaw in the webpage cannot erase an entry.
+- They only share files, never memory.
+
+### Processes
+
+`my_siem` is one program that runs as two processes. Only the backend has to be started:
+
+1. `my_siem` starts as root and becomes the backend. It stays root, to read the logs and
+   capture packets.
+2. The backend starts the same program again, as `my_siem frontend`. This one opens the port,
+   then switches to the `my_siem` user for good before it serves any page.
+
+| When | Then |
+| ---- | ---- |
+| The frontend stops or crashes | The backend keeps recording, and starts it again after about 5 seconds |
+| The backend stops, even killed with `kill -9` | The frontend stops too, so nothing keeps the port |
+| A second backend starts on the same folder | It stops with an error: only one may write |
+| The siem is not started as root | Both processes run as the current user |
+
+The standalone binary shows a third process in `ps`: PyInstaller's launcher, which unpacks
+the program and waits for it to end.
+
+```
+root     my_siem              launcher (standalone binary only)
+root     my_siem              backend
+my_siem  my_siem frontend     frontend
+```
+
+`my_siem frontend` can also be run alone, to browse the existing flogs without recording.
+
+How each part works inside: [src/my_siem/README.md](src/my_siem/README.md).
 
 ## Quick start
 
@@ -11,376 +96,298 @@ Security Information and Event Management, built in Python on top of [Scapy](htt
 
 Without them installed, run through Nix: `nix-shell -p uv just`.
 
-### Setup
+### Try it from the repo
 
 ```sh
 git clone <repo-url> && cd Cyber-Def-SIEM
-just sync                   # create .venv and install dependencies, dev tools included
-just set-githooks           # enable the repo's git hooks
-just check                  # lint, type-check and test
-just run --path . --stdout  # run every command, config and logs in the repo
-just build                  # build a standalone binary at dist/my_siem
-just install DEST           # build, then install it into DEST (a folder or user@host:/dir)
+just sync            # create .venv and install dependencies, dev tools included
+just set-githooks    # enable the repo's git hooks
+just check           # lint, type-check and test
+just run --path .    # config, flogs and state in the repo (git-ignored)
 ```
 
-> Sniffing packets with Scapy needs root or the `CAP_NET_RAW` capability.
+Then open <http://localhost:8080/>. Without root, the siem runs as you: it reads only the
+logs you can read (most need the `adm` group), and packet capture shows as failed on the
+*Siem status* page.
+
+### Install it on a server
+
+1. Build and copy the binary: `just install user@host:/opt/bin`. It only runs on systems
+   with the build machine's glibc version or a newer one: build it on the server's
+   distribution, or an older one.
+2. On the server, create the user that runs the webpage. Started as root without it, the
+   siem stops with an error rather than serve a page as root:
+
+   ```sh
+   sudo useradd --system --user-group --no-create-home --shell /usr/sbin/nologin my_siem
+   ```
+
+3. Give nginx [the siem's log format](#nginx), and install [auditd](#auditd) if the host
+   allows it.
+4. Run `sudo /opt/bin/my_siem`. The first run creates `/etc/my_siem/config/siem.json`, then
+   reads the existing logs and their rotated copies.
+5. Set `ssh.allowed_users` or `ssh.allowed_groups` in that file, then restart the siem:
+   **until then, `ssh_forbidden_login` cannot be raised**.
+6. Put the proxy that handles the login in front of `127.0.0.1:8080`, and add the host name
+   it sends to `allowed_hosts`. Other `Host` headers get `400`.
+
+> [!WARNING]
+> The webpage has no login of its own, and shows users, addresses and commands. It listens
+> on `127.0.0.1` only, which cannot be changed. Any local user of the host can still open it.
+
+To let someone read the flogs from a shell, add them to the `my_siem` group.
 
 ### Usage
 
 ```
-my_siem [--stdout] [--no-log] [--path PATH] [--api [--api-host HOST] [--api-port PORT]] [COMMAND [command flags]]...
+my_siem [-h] [--version] [--path PATH] [backend | frontend]
 ```
 
-| Command | Description |
-| ------- | ----------- |
-| `ssh`   | Track SSH connections on this system (see [below](#tracking-ssh-connections)) |
-| `http`  | Track HTTP requests and responses on the wire (see [below](#tracking-http-traffic)) |
-| `https` | Track TLS handshakes on the wire (see [below](#tracking-https-traffic)) |
-| `dummy` | Generate placeholder data, a template for new commands (see [below](#placeholder-data)) |
+| Argument      | Description |
+| ------------- | ----------- |
+| `backend`     | Default. Reads the logs, writes the flogs, and starts the frontend |
+| `frontend`    | Only serves the webpage, from the flogs already there |
+| `--path PATH` | Root folder of `config/`, `flogs/` and `state/` (default: `/etc/my_siem`) |
 
-With no command, every command runs. Name one or more to run only those, each followed by
-its own flags: `my_siem --api ssh --ports 22,2222 dummy --interval 2`. The commands run side
-by side, each with its own config and log file; if one crashes, my_siem stops.
+Everything else is in the [config](#configuration). Only one backend can run per root
+folder. Stop it with Ctrl+C or `SIGTERM`.
 
-| Flag          | Description                                                     |
-| ------------- | --------------------------------------------------------------- |
-| `-h, --help`  | Show usage (`my_siem ssh --help` for the command's own flags)   |
-| `--stdout`    | Also print events to stdout (default: off)                      |
-| `--no-log`    | Do not write events to log files (default: off)                 |
-| `--path PATH` | Root folder of `config/` and `logs/` (default: `/etc/my_siem`)  |
-| `--api`       | Serve a live dashboard and the monitoring data over HTTP (see [API](#api)) |
-| `--api-host HOST` | Address the API listens on (default: `127.0.0.1`)           |
-| `--api-port PORT` | Port the API listens on (default: `8080`)                   |
+## Preparing the host
 
-General flags may go before or after the commands. Command-line flags override the config files.
+### nginx
 
-### Configuration and logs
+nginx's default format has neither the requested host nor the scheme. Without them **every
+request is filed under HTTP**, and the pages say so. In the `http` block:
+
+```nginx
+log_format siem '$remote_addr - $remote_user [$time_local] "$request" $status $body_bytes_sent '
+                '"$http_referer" "$http_user_agent" "$host" "$scheme"';
+access_log /var/log/nginx/access.log siem;
+```
+
+Requests logged before the change stay under HTTP. Behind another proxy, `$remote_addr` is
+that proxy: set nginx's `real_ip` module up, or the alerts will count everyone as one address.
+
+### auditd
+
+Linux does not log processes by default. Install `auditd`, put these rules in
+`/etc/audit/rules.d/siem.rules`, then run `sudo augenrules --load`:
+
+```
+-a always,exit -F arch=b64 -S execve,execveat -k siem_exec
+-a always,exit -F arch=b64 -S kill,tkill,tgkill -F a1!=0 -k siem_kill
+```
+
+Add the same with `arch=b32` to cover 32-bit programs. While `auditd` is not running, the
+processes pages are disabled, and user activity lists only the commands run through `sudo`.
+The siem checks every 10 seconds, so the pages recover without a restart. `auditd` normally
+cannot run in a container, such as the bastion.
+
+## The webpage
+
+Every section has a **Logs** and an **Alerts** page, with the same layout: filters, a chart
+and a table, newest first. Pages refresh every 5 seconds; **Pause refresh** stops that.
+
+| Section | Entries | From |
+| ------- | ------- | ---- |
+| Overview | Every metric together | The flogs of all metrics |
+| User activity | Logins, logouts, commands, failed `sudo`, account changes | `auth.log`, `audit.log` |
+| SSH | Logins, failed logins, logouts | `auth.log` |
+| HTTP, HTTPS | Requests with their reply | `access.log` |
+| Processes | Processes started, killed, or killed for lack of memory | `audit.log`, `kern.log` |
+| Packet | Connections, plaintext HTTP, TLS handshakes | Packet capture |
+| Siem status | CPU usage, running time, flogs size, state of each source | The backend |
+
+- **Same event** next to an entry opens the overview on every entry of the same event, such
+  as an ssh connection and the user's login.
+- **Details** next to an alert says how severe it is, what is monitored, why, and how, with
+  the thresholds in use.
+- A search that reads for too long stops, and says how far back it went. Narrow the time to
+  see further.
+
+### Filters and JSON
+
+The filters are in the URL, so a search can be bookmarked or shared. `/api/<section>/<view>`
+runs the same search as the page `/<section>/<view>`, and answers JSON:
+
+```sh
+curl 'localhost:8080/api/ssh/alerts?period=7d&ip=10.0.0.5'
+curl 'localhost:8080/api/overview/logs?user=bob&from=2026-12-18T09:00&to=2026-12-18T10:00'
+```
+
+Sections are `overview`, `user`, `ssh`, `http`, `https`, `processes` and `packet`; views are
+`logs` and `alerts`.
+
+| Parameter | Value |
+| --------- | ----- |
+| `period` | `15m`, `1h`, `6h`, `24h` (default), `7d`, `30d` or `100d`, in whole minutes, hours or days |
+| `from`, `to` | Exact times in Paris time, such as `2026-12-18T14:30`. They replace `period` |
+| `user` | A user name, or its start followed by `*`. Not for `http`, `https` and `packet` |
+| `ip` | An IP address, or its start followed by `*`. Not for `processes` |
+| `metric` | Overview only: one metric |
+| `activity` | Logs only: an [event name](#flogs) |
+| `alert`, `severity` | Alerts only: an [alert](#alerts), a severity from 1 to 10 |
+| `event` | A `siem.event.id`: the entries of one event |
+| `page` | 100 entries per page, from 1 |
+
+The answer holds `entries` (the records, plus their `metric`), `more` (whether there is
+another page) and `searched_back_to` (set when the search stopped early). A wrong filter gets
+`422`. `GET /healthz` answers `{"status": "ok"}`. Only `GET` and `HEAD` are allowed.
+
+## Alerts
+
+Thresholds are the defaults; the **Details** popup shows the configured ones.
+
+| Section | Alert | Severity | Raised when |
+| ------- | ----- | -------- | ----------- |
+| SSH | `ssh_bruteforce` | 7 | An address fails 5 logins in 60 s |
+| SSH | `ssh_forbidden_login` | 10 | A user who is not in the allowed users or groups logs in |
+| SSH | `ssh_login_after_bruteforce` | 9 | An address logs in within an hour of its `ssh_bruteforce` |
+| HTTP | `http_suspicious_request` | 6 | A request matches an attack pattern or a scanner's user agent |
+| HTTP | `http_request_flood` | 5 | An address sends 100 requests in 60 s |
+| HTTP | `http_error_scan` | 4 | An address gets 20 replies with a 4xx status in 60 s |
+| HTTP | `http_attack_succeeded` | 8 | A request matching an attack pattern gets a 200 reply |
+| User activity | `sudo_failed_commands` | 6 | A user has 3 failed sudo commands in 60 s |
+| User activity | `sudo_failed_passwords` | 7 | A user types 2 wrong sudo passwords in 5 minutes |
+| User activity | `sudo_not_in_sudoers` | 8 | A user who is not in sudoers tries `sudo` |
+| User activity | `system_log_tampered` | 10 | A system log shrinks or disappears without a rotated copy |
+| User activity | `account_changed` | 9 | An account is created, or added to an admin group |
+| User activity | `sudo_sensitive_command` | 9 | A sudo command touches a sensitive file or opens a root shell |
+| Processes | `web_shell_started` | 10 | The web server's user starts a shell |
+| Packet | `ssh_conn_flood` | 5 | An address opens 20 ssh connections in 60 s |
+| Packet | `https_conn_flood` | 5 | An address opens 100 https connections in 60 s |
+| Packet | `https_legacy_tls` | 2 | A client offers nothing newer than TLS 1.1 |
+
+The `http_*` alerts cover https requests too, as both come from the same access log. They are
+all listed under HTTP and in the overview, and the HTTPS alerts page links to them.
+
+## Configuration
+
+`<path>/config/siem.json` is read at startup. A missing file is created with the defaults,
+keys left out keep theirs, unknown keys are warned about, and a wrong value stops the siem
+with an error.
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `port` | `8080` | Port of the webpage, on `127.0.0.1` |
+| `allowed_hosts` | `["localhost", "127.0.0.1"]` | Host names the webpage answers to (against DNS rebinding) |
+| `user` | `"my_siem"` | Runs the webpage, and its group can read the flogs. Used when started as root |
+| `flog_max_mb` | `1024` | Size of a metric's flogs past which the oldest are deleted |
+| `flog_keep_mb` | `900` | Size left after that |
+
+`sources`: a file path. For the first two, also `"journald"`, or `"auto"` for the file if it
+exists, else journald.
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `auth_log` | `"auto"` | `/var/log/auth.log` |
+| `kern_log` | `"auto"` | `/var/log/kern.log` |
+| `access_log` | `"auto"` | nginx's access log, else Apache's |
+| `audit_log` | `"/var/log/audit/audit.log"` | auditd's log |
+
+`ssh`, `http` (which also covers https) and `user_activity`. Windows are in seconds:
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `ssh.fail_threshold`, `ssh.window` | `5`, `60` | `ssh_bruteforce` |
+| `ssh.bruteforce_memory` | `3600` | How long a login after a brute force raises an alert |
+| `ssh.allowed_users`, `ssh.allowed_groups` | `[]` | Who may use ssh. A user in either is allowed. With both empty, `ssh_forbidden_login` is off |
+| `http.request_threshold` | `100` | `http_request_flood` |
+| `http.error_threshold` | `20` | `http_error_scan` |
+| `http.window` | `60` | For both |
+| `user_activity.login_services` | `["sshd", "login"]` | PAM services whose sessions are logins |
+| `user_activity.admin_groups` | `["adm", "admin", "docker", "root", "sudo", "wheel"]` | Groups that raise `account_changed` |
+| `user_activity.failed_commands_threshold`, `…_window` | `3`, `60` | `sudo_failed_commands` |
+| `user_activity.failed_passwords_threshold`, `…_window` | `2`, `300` | `sudo_failed_passwords` |
+| `user_activity.sensitive_commands` | sudoers, `authorized_keys`, `/var/log`, `my_siem` | Regular expressions that raise `sudo_sensitive_command`. Root shells always do |
+
+`processes` and `packet`:
+
+| Key | Default | Description |
+| --- | ------- | ----------- |
+| `processes.web_users` | `["www-data"]` | The web server's users |
+| `processes.shells` | `["sh", "bash", "dash", …]` | Programs that raise `web_shell_started` |
+| `packet.enabled` | `true` | Capture packets (needs root or `CAP_NET_RAW`) |
+| `packet.interface` | `null` | One interface, or `null` for all. Name one if containers publish the same ports as the host, or their connections count twice |
+| `packet.ssh_ports`, `http_ports`, `https_ports` | `[22]`, `[80]`, `[443]` | A list, or a string such as `"22,221-229"` |
+| `packet.ssh_conn_threshold`, `https_conn_threshold` | `20`, `100` | Connection floods |
+| `packet.window` | `60` | For both floods and `https_legacy_tls` |
+
+## Flogs
 
 ```
 <path>/
-├── config/
-│   ├── config.json        general config
-│   └── <command>/config.json
-└── logs/
-    └── <command>/
-        ├── <command>.<YYYY-MM-DDTHH±hhmm>.jsonl     raw events of the current hour
-        ├── <command>.<YYYY-MM-DDTHH±hhmm>.jsonl.gz  raw events of a closed hour
-        └── rollup.json                          event counts per minute, hour and day
+├── config/siem.json
+├── flogs/<metric>/<YYYY-MM-DD>/
+│   ├── <metric>.<YYYY-MM-DDTHH±hhmm>.flog.jsonl      the current hour
+│   └── <metric>.<YYYY-MM-DDTHH±hhmm>.flog.jsonl.gz   a closed hour
+└── state/            how far each source was read, the counts, the backend's status
 ```
 
-All config files are JSON and optional: a missing file (and its folders) is created with
-the built-in defaults, with a warning, and later runs read it from there. If it cannot be
-created (e.g. no write access), the defaults are used for that run. Keys left out of a
-file keep their default; unknown keys are warned about; a malformed file or wrong value type stops my_siem with an error.
-Run once with `--path .` to get every config file, each key at its default, under `config/`.
+One JSON line per entry, following the
+[OpenTelemetry log data model](https://opentelemetry.io/docs/specs/otel/logs/data-model/).
+Files are cut in Paris time (`Europe/Paris`); timestamps are in UTC:
 
-`config/config.json`:
+```json
+{"timestamp":"2026-12-18T11:00:00.000000Z","severity_number":9,"severity_text":"INFO","event_name":"siem.ssh.login_success","body":"…","attributes":{"user.name":"bob","client.address":"10.0.0.5","siem.event.id":"sshd-7-1797591600","siem.source.position":"…"}}
+```
 
-| Key      | Default | Description                       |
-| -------- | ------- | --------------------------------- |
-| `stdout` | `false` | Also print events to stdout       |
-| `log`    | `true`  | Write events to the log file      |
-| `api`    | `false` | Serve the API (as `--api`)        |
-| `api_host` | `"127.0.0.1"` | Address the API listens on |
-| `api_port` | `8080`  | Port the API listens on         |
-| `api_allowed_hosts` | `["localhost", "127.0.0.1", "::1"]` | Host names the API answers to, besides `api_host` (against DNS rebinding) |
-| `log_max_age_days` | `100` | Raw log files older than this are deleted (per command) |
-| `log_max_size_mb` | `1024` | Past this total, the oldest raw log files are deleted (per command) |
-
-### API
-
-With `--api`, my_siem also runs an HTTP server (FastAPI) while it monitors: a
-dashboard rendered by the server, and the same data as JSON. It is read-only but for
-`POST /admin/import` (see [Admin tab](#admin-tab)): any other method than `GET` or `HEAD`
-gets `405`, on every path:
+| Metric | Event names |
+| ------ | ----------- |
+| `user` | `siem.user.login`, `logout`, `command`, `sudo_failed`, `account_changed` |
+| `ssh` | `siem.ssh.login_success`, `login_failure`, `invalid_user`, `logout` |
+| `http` | `siem.http.request`, and `siem.http.reply` for migrated replies without their request |
+| `https` | `siem.https.request` |
+| `processes` | `siem.process.started`, `killed`, `oom_killed` |
+| `packet` | `siem.packet.opened`, `closed`, `http_request`, `http_reply`, `tls_hello`, `not_tls` |
+| any | `siem.alert.<alert>`, with `siem.alert.severity` |
 
 ```sh
-sudo .venv/bin/my_siem --api
-xdg-open http://localhost:8080/   # dashboard
-curl localhost:8080/ssh                      # JSON, last 60 minutes
-curl 'localhost:8080/ssh?unit=day&count=7'    # JSON, last 7 days
+zcat -f /etc/my_siem/flogs/ssh/2026-12-*/* | jq -c 'select(.attributes."user.name" == "bob")'
 ```
 
-| Endpoint                | Returns                                                         |
-| ----------------------- | --------------------------------------------------------------- |
-| `GET /`                 | Redirects to the first running command's dashboard              |
-| `GET /ui/<command>`     | The command's dashboard tab                                     |
-| `GET /ui/<command>/fragment` | The tab's content alone, polled by the page every 5 s       |
-| `GET /<command>`        | The command's live state, and what it logged in a window, as JSON (below) |
-| `GET /healthz`          | `{"status": "ok", "commands": ["ssh", "dummy"]}`                |
-| `GET /ui/admin`         | The admin tab (see [Admin tab](#admin-tab))                     |
-| `GET /admin/jobs`       | Every service's scheduled jobs: frequency, last run             |
-| `GET /admin/logs`       | Size of each folder under `logs/`                               |
-| `GET /admin/import/estimate?command=ssh&unit=day&count=7` | What an import would read and write, writing nothing |
-| `POST /admin/import`    | Start an import: `{"commands": ["ssh"], "unit": "day", "count": 7}`; `409` while one runs |
-| `GET /admin/import/start?command=ssh&unit=day&count=7&token=...` | Start an import through a proxy that only forwards `GET` (token below) |
-| `GET /admin/import`     | The last import, as it goes (`{"state": "idle"}` before any)    |
-| `GET /docs`             | Interactive OpenAPI docs                                        |
+- **Permissions**: files are `0640` and folders `0750`, owned by root, readable by the
+  `my_siem` group.
+- **Space**: nothing is deleted for its age. Past `flog_max_mb`, a metric's oldest files go
+  until `flog_keep_mb` are left, but never the current hour's.
+- **Restarts**: the siem resumes each log where it stopped, through the rotated copies, and
+  writes no entry twice, even after a crash. Packets sent while it was stopped are lost.
 
-Every page, fragment and `GET /<command>` takes a time window: `unit` (`minute`, `hour` or
-`day`) and `count` (1 to 60 minutes, 24 hours or 100 days; default: 60 minutes). It counts
-whole Paris buckets, the current one included: "3 hours" at 14:20 starts at 12:00, and
-"2 days" starts at yesterday's midnight. On the dashboard it is the **Time range** bar: pick
-a unit, then drag the slider or type the number (a typed value applies after a short
-pause, or on Enter, and is clamped to the unit's range). The window is kept in the URL and the tab links, so a reload or a
-tab switch keeps it. Pages forgive a bad window (they clamp it); the JSON API answers `422`.
+## Upgrading from the prototype
 
-| Command | Dashboard tab and JSON (`window`: from the logs; the rest: live) |
-| ------- | ---------------------------- |
-| `ssh`   | Window: login outcomes, failed logins, alerts and new connections per bucket, the last 100 logins and alerts. Live: config, source status, uptime, active connections |
-| `http`  | Window: requests, responses by status class, matches per attack rule, the last 100 requests and alerts. Live: as `ssh` |
-| `https` | Window: TLS versions offered, missing SNI, legacy TLS, the last 100 connection openings (server name, version, ALPN) and alerts. Live: as `ssh` |
-| `dummy` | Window: allowed and blocked events, detections per rule. Live: config |
+Start the new version on the same `--path`. On its first run it:
 
-In the JSON, `window` holds `unit`, `count`, `since`, `totals` (the window's counts by key),
-`buckets` (each one's start and counts) and `events` (the newest 100 records of each kind,
-as logged, newest first). Counts come from `rollup.json` and records from the hourly log
-files (see [Configuration and logs](#configuration-and-logs)), so the window reaches back
-past restarts. With `--no-log` both live in memory, for the current run only.
+- takes over the prototype's thresholds, ports and log paths into `siem.json`. The old config
+  files are then ignored;
+- converts the prototype's logs (`logs/ssh`, `logs/http`, `logs/https`) into flogs with their
+  original timestamps. The old files are never changed: delete them when you are satisfied.
 
-Only the running commands' endpoints exist (no `/ssh` under `my_siem dummy`). The dashboard
-works without JavaScript (it then shows the data as of the page load); with it,
-`static/live.js` re-fetches the fragment every 5 s and swaps it in. It polls rather than
-streams because proxies that only forward finished responses would hold a stream forever.
-Active connections are not logged, only sampled: their chart stays live whatever the
-window, sampled by the server on every 5 s of the clock (:00, :05, ...) and kept for 10
-minutes, so it survives reloads but not restarts.
+What changed for users and scripts:
 
-The server listens on `127.0.0.1` by default. It has no login and exposes users and
-addresses, so keep it local and put it behind a proxy that handles authentication. Add the
-host name the proxy sends to `api_allowed_hosts`; other `Host` headers get `400`.
+- The `ssh`, `http`, `https` and `dummy` commands, their flags, `--stdout`, `--no-log` and the
+  `--api*` flags are gone. The webpage is always served.
+- The listening address cannot be changed. If `api_host` was not `127.0.0.1`, the proxy must
+  now run on the host.
+- `/ssh`, `/ui/…` and `/admin/…` are replaced by `/api/<section>/<view>` and
+  `/<section>/<view>`.
+- The admin tab's log import is gone: the logs are caught up on their own.
+- As root, the `my_siem` user must exist.
 
-All time is cut in Paris time (`Europe/Paris`), whatever the host's time zone: log file
-hours, count buckets (a day starts at Paris midnight, so it lasts 23 or 25 hours on DST
-changes), the dashboard's clock and the API's timestamps. Event timestamps in the logs stay
-in UTC (`...Z`), as OpenTelemetry writes them.
-
-Log folders are created when missing. Raw events go to one file per hour, named after the
-Paris hour they were written in and its UTC offset (`ssh.2026-11-27T15+0100.jsonl`), so the
-hour repeated when DST ends gets two files (`T02+0200`, then `T02+0100`). A run that starts within an hour that already has a file
-appends to it, never overwriting it (the run's first event, `siem.log.opened`, then has
-`siem.log.resumed: true`). Log files are created with mode `0640`.
-
-Retention runs in the background at startup and whenever a new hour starts: closed hours
-are gzipped (about 10 to 50 times smaller), files past `log_max_age_days` are deleted, then
-the oldest files until the folder fits in `log_max_size_mb`. The file being written is
-never touched, so one very busy hour can exceed the size cap until the next hour.
-Files left over from older versions (`<command>.jsonl`) are not managed; move or delete them.
-
-Alongside, `rollup.json` keeps how many events of each name happened per minute (last
-60 minutes), per hour (last 24 hours) and per day (last 100 days). It stays a few KB
-whatever the traffic, outlives the raw logs, and is saved every minute and on exit (a crash
-loses at most the last minute). With `--no-log` the counts are kept in memory only.
-
-### Admin tab
-
-The dashboard's last tab, **Admin** (`/ui/admin`), has three parts:
-
-- **Scheduled jobs**: what each service runs on its own, how often, and when it last ran
-  (as of the page load: this tab is not polled, reload it to update). Each command's log manager starts a new hourly
-  file and sweeps (gzip, retention) on the first event of each hour, and saves
-  `rollup.json` on the first event of each minute: a quiet command waits for its next
-  event. The dashboard samples active connections every 5 s. A log import shows up too.
-- **Log size**: every folder under `logs/`, running command or not, from the file sizes:
-  files of hours not gzipped yet, gzipped ones, the rest (`rollup.json`, leftovers), and
-  how much of `log_max_size_mb` the log files take. **Rescan** reads the sizes again.
-- **Log importer**: reads the host's own logs again into the commands' log folders. Tick
-  the commands, pick the last N hours (up to 24) or days (up to 100, and no more than
-  `log_max_age_days`), then **Estimate…**: it reads everything and says how many records
-  are new and how much they take gzipped, warning when a folder would pass its size cap.
-  **Import** then runs it in the background. It needs JavaScript and log files.
-
-| Command | Imports from |
-| ------- | ------------ |
-| `ssh`   | sshd's logs, where `auth_log` points: the file and its rotated copies (`auth.log.1`, `auth.log.2.gz`...), or journald |
-| `http`  | The web server's access log, where `access_log` points (nginx's or Apache's combined or common format), and its rotated copies |
-
-Imported lines go through the command's own code, so they are logged, counted and alerted
-on as live ones would be (the alerts of a replay start from a clean slate at the span's
-start). Each imported record carries `siem.import.source`, the file it came from. Only
-closed hours are written, up to the start of the current one: the running command covers
-that one. Each goes into its own hour's file, as one more gzip member, so retention ages it
-like the rest. Records already logged are skipped, so an import can be run again:
-
-- `ssh` reads the same lines as the running command, so a record already logged (by
-  the startup catch-up, or an earlier import) is matched exactly and left out. An alert
-  within `window` seconds of a logged one of the same name and address is that alert.
-- `http`'s live source is the sniffer, which sees the same requests differently (with
-  ports, at another moment): an hour in which `http` already logged requests live is
-  skipped whole, and the estimate says how many were.
-
-Only running commands that write log files can import. Starting an import is the API's
-one write: it must send a JSON body, and a browser's `Origin` must name the host the
-request went to (or one listed by name in `api_allowed_hosts`, for a proxy that rewrites
-`Host`), so a page on another site cannot start one, even with `api_allowed_hosts: ["*"]`.
-
-Behind a proxy that only forwards `GET`, the POST gets `405` from the proxy, and the admin
-tab retries with `GET /admin/import/start`, carrying a token embedded in the admin page.
-The token is random, new on each run, and only that page holds it: another site can link
-to the URL but cannot read the page, so it cannot start an import. A token from before a
-restart is refused (`403`): reload the tab. The token travels in the URL, so a proxy that
-logs URLs keeps it until the next restart.
-
-### Tracking SSH connections
-
-```sh
-sudo .venv/bin/my_siem ssh --ports 22,221-229
-```
-
-`config/ssh/config.json` (each key also has a flag, shown in `my_siem ssh --help`):
-
-| Key              | Default  | Description                                                    |
-| ---------------- | -------- | -------------------------------------------------------------- |
-| `ports`          | `"22"`   | SSH ports, as a list (`[22, 2222]`) or a string (`"22,221-229"`) |
-| `interface`      | `null`   | Interface to sniff on (`null`: all)                            |
-| `auth_log`       | `"auto"` | `"auto"` (auth.log, else journald), `"journald"`, or a file path |
-| `read_auth_log`  | `true`   | Read sshd logs (`--no-auth-log` to disable)                    |
-| `sniff_traffic`  | `true`   | Sniff network traffic (`--no-sniff-traffic` to disable)        |
-| `fail_threshold` | `5`      | Failed logins from one IP that raise an alert                  |
-| `conn_threshold` | `20`     | New connections from one IP that raise an alert                |
-| `window`         | `60`     | Alert window, in seconds                                       |
-
-Two sources run side by side:
-
-- **sshd logs** (`/var/log/auth.log`, or journald when it is missing or with `--journal`):
-  successful and failed logins, invalid users and logouts, with user and source address.
-- **network** (Scapy): every TCP connection to the given ports, with duration, packets
-  and bytes. It also sees SSH daemons whose logs are not on this host, such as containers.
-
-Alerts are raised when one IP makes `fail_threshold` failed logins
-or `conn_threshold` new connections within `window` seconds.
-
-### Tracking HTTP traffic
-
-```sh
-sudo .venv/bin/my_siem http --ports 80,801-809,8010-8015
-```
-
-`http` sniffs plaintext HTTP/1.x on the given ports. From each request it reads the
-method, target, `Host` and `User-Agent`; from each response, the status code. Every
-request and response is logged. Requests split across TCP segments, HTTP/2 and anything
-inside TLS are not seen (see `https`, or the web server's own logs).
-
-`config/http/config.json` (each key also has a flag, shown in `my_siem http --help`):
-
-| Key                 | Default | Description                                          |
-| ------------------- | ------- | ---------------------------------------------------- |
-| `ports`             | `"80"`  | HTTP ports, as a list or a string, like `ssh`'s      |
-| `interface`         | `null`  | Interface to sniff on (`null`: all)                  |
-| `request_threshold` | `100`   | Requests from one IP that raise an alert             |
-| `error_threshold`   | `20`    | 4xx responses to one IP that raise an alert          |
-| `window`            | `60`    | Alert window, in seconds                             |
-| `access_log`        | `"auto"` | Access log the [log import](#admin-tab) reads: `"auto"` (nginx's, else Apache's) or a file path |
-
-Alerts:
-
-- `http_suspicious_request`, on every request matching an attack pattern: path
-  traversal, SQL injection, XSS, command injection, Log4Shell, probes for sensitive
-  files (`.env`, `.git/`, `/etc/passwd`, …) or admin pages (`wp-login.php`,
-  `phpmyadmin`, …), and scanner user agents (sqlmap, nikto, Nmap, gobuster, …).
-  Patterns are checked on the target both as sent and URL-decoded.
-- `http_request_flood`, when one IP sends `request_threshold` requests within `window`.
-- `http_error_scan`, when one IP gets `error_threshold` 4xx responses within `window`:
-  it is guessing paths.
-
-### Tracking HTTPS traffic
-
-```sh
-sudo .venv/bin/my_siem https --ports 443,8443
-```
-
-The traffic is encrypted, so `https` reads only the TLS ClientHello that opens each
-connection: the server name asked for (SNI), the highest TLS version offered and the
-application protocols (ALPN). A ClientHello split over several TCP segments is put back
-together. A connection that opens with something other than TLS is logged too, as
-plaintext HTTP or as non-TLS traffic. Connections already open when my_siem starts are
-skipped.
-
-`config/https/config.json` (each key also has a flag, shown in `my_siem https --help`):
-
-| Key              | Default | Description                                     |
-| ---------------- | ------- | ----------------------------------------------- |
-| `ports`          | `"443"` | HTTPS ports, as a list or a string              |
-| `interface`      | `null`  | Interface to sniff on (`null`: all)             |
-| `conn_threshold` | `100`   | New connections from one IP that raise an alert |
-| `window`         | `60`    | Alert window, in seconds                        |
-
-Alerts:
-
-- `https_conn_flood`, when one IP opens `conn_threshold` connections within `window`.
-- `https_legacy_tls`, when a client offers nothing newer than TLS 1.1 (at most once
-  per IP per `window`); old clients and scanners do.
-
-### Placeholder data
-
-```sh
-.venv/bin/my_siem --path . --api dummy --interval 2
-```
-
-`dummy` needs no privileges and reads nothing from the system. It starts from seeded
-placeholder data (24 hours of allowed and blocked events, detections per rule), then every
-`interval` seconds adds a little to the current hour, so its dashboard tab moves. It logs
-only its startup events. Copy it to start a new command.
-
-`config/dummy/config.json` (`--interval` also exists as a flag):
-
-| Key        | Default | Description                                  |
-| ---------- | ------- | -------------------------------------------- |
-| `interval` | `5`     | Seconds between updates                      |
-| `seed`     | `42`    | Random seed of the starting data             |
-
-### Output format
-
-Every event is written as one JSON line following the
-[OpenTelemetry log data model](https://opentelemetry.io/docs/specs/otel/logs/data-model/)
-(`timestamp`, `severity_number`, `severity_text`, `event_name`, `body`, `attributes`).
-Fields that are always empty here are left out: the trace fields (no tracing) and the
-observed time (a few µs after `timestamp`). They appear only if a record carries them.
-
-Who wrote the events (`resource`: host, version, run instance) is not repeated on each
-line. A log file starts with a `{"resource": {...}}` line, and each later run appending to it
-writes its own; it applies to the records below it. On stdout, several commands share the
-stream, so each line carries its `resource` instead.
-Attributes use the OTel semantic conventions (`client.address`, `server.port`, `user.name`,
-`process.pid`, …); SIEM-specific ones are namespaced under `siem.`.
-
-| `event_name`                                        | Severity |
-| --------------------------------------------------- | -------- |
-| `siem.ssh.login_success`, `siem.ssh.logout`         | INFO     |
-| `siem.ssh.login_failure`, `siem.ssh.invalid_user`   | WARN     |
-| `siem.ssh.connection.opened`, `.closed`             | INFO     |
-| `siem.alert.ssh_bruteforce`, `siem.alert.ssh_conn_flood` | ERROR |
-| `siem.http.request`                                 | INFO (WARN if it matches an attack pattern) |
-| `siem.http.response`                                | INFO (WARN for 4xx and 5xx) |
-| `siem.alert.http_suspicious_request`, `.http_request_flood`, `.http_error_scan` | ERROR |
-| `siem.https.client_hello`                           | INFO (WARN below TLS 1.2) |
-| `siem.https.plaintext_http`, `siem.https.not_tls`   | WARN     |
-| `siem.alert.https_conn_flood`, `.https_legacy_tls`  | ERROR    |
-| `siem.source.started` / `siem.source.failed`        | INFO / ERROR |
-| `siem.log.opened`, `siem.api.started`              | INFO     |
-| `siem.config.created`, `siem.config.missing`, `siem.config.unknown_key` | WARN     |
-
-```sh
-zcat -f /etc/my_siem/logs/ssh/ssh.*.jsonl* | jq 'select(.severity_text == "ERROR")'   # only alerts and failures
-zcat -f /etc/my_siem/logs/ssh/ssh.*.jsonl* | jq -c 'select(.event_name)'               # events, without resource lines
-```
+## Development
 
 ### Project layout
 
-How the commands and the dashboard work inside, and how to add a command: [src/my_siem/README.md](src/my_siem/README.md). What each command reads, and how: [ssh](src/my_siem/ssh/README.md), [http](src/my_siem/http/README.md), [https](src/my_siem/https/README.md), [dummy](src/my_siem/dummy/README.md).
-
 ```
 src/my_siem/   the package (entry point: my_siem.main:main)
-  ssh/         the `ssh` command: sshd log parsing, monitor, flags
-  http/        the `http` command: HTTP parsing, attack patterns, watcher, flags
-  https/       the `https` command: TLS ClientHello parsing, watcher, flags
-  net.py       TCP connection tracking and the sniffer, shared by ssh, http and https
-  dummy/       the `dummy` command: placeholder data, a template for new commands
-  logs/        log files, counts and the reading back of both; the log import
-  web/         the dashboard: Jinja2 templates, SVG chart geometry, polled fragments, admin tab
-config/        configs written when run with --path . (git-ignored)
-logs/          log output when run with --path . (git-ignored)
+  sources/     what is read: one parser per system log, the packet capture
+  flogs/       what is written: files, counts, search, migration of the prototype's logs
+  web/         the pages: filters, tables, chart, Jinja2 templates
+  wire/        HTTP, TLS and TCP parsing
+  backend.py   the process that writes
+  frontend.py  the process that serves the pages
+config/, flogs/, state/   written when run with --path . (git-ignored)
 tests/         pytest suite
+docs/          ADR, audit, server inventory
 .githooks/     local git hooks
 .github/       CI workflows, issue/PR templates, rulesets
 ```
@@ -466,13 +473,13 @@ Code that will need more work says so where it lives, with a tag comment that na
 kind of work, so `just codetags` lists everything that is pending:
 
 ```python
-# HACK(import): a GET can start an import, for a proxy that forwards GET only.
-# Ends when the proxy forwards POST; then drop this route and the token. #42
+# HACK(web): the theme is a cookie, as the proxy drops the header that tells it.
+# Ends when the proxy forwards Sec-CH-Prefers-Color-Scheme; then drop the cookie. #42
 ```
 
 - **Shape**: `TAG(scope): what is wrong or missing.` then why it is so, and **what would
   end it** (the condition to remove the comment). Add an issue number (`#42`) when one exists.
-- **Scope** is the area (`import`, `api`, `logs`, `ssh`...), not a person: `git blame`
+- **Scope** is the area (`web`, `flogs`, `sources`...), not a person: `git blame`
   already names the author.
 - **One tag per comment**, on the line above the code it is about. The same tags go in
   JavaScript, CSS and templates, in their own comment syntax (`//`, `/* */`, `{# #}`).

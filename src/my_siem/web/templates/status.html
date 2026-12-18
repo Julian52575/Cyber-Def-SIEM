@@ -1,0 +1,38 @@
+{% extends "base.html" %}
+{% from "notices.html" import show %}
+{% block content %}
+{{ show(notices, root) }}
+<p class="muted">As of {{ updated }}. Reload the page to update.</p>
+<dl class="tiles">
+  {% for label, value, sub in tiles %}
+  <div class="card"><dt>{{ label }}</dt><dd><span class="value">{{ value }}</span> <span class="muted">{{ sub }}</span></dd></div>
+  {% endfor %}
+</dl>
+<section class="card" aria-labelledby="sources-title">
+  <h2 id="sources-title">Sources</h2>
+  <div class="table" tabindex="0" role="region" aria-label="Sources table">
+    <table>
+      <thead><tr><th scope="col">Source</th><th scope="col">Status</th><th scope="col">Details</th></tr></thead>
+      <tbody>
+        {% for name, status, detail in sources %}
+        <tr><th scope="row">{{ name }}</th><td>{{ status }}</td><td class="wrap">{{ detail }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+<section class="card" aria-labelledby="sizes-title">
+  <h2 id="sizes-title">Flogs size</h2>
+  <p class="muted">Past {{ cap }}, a section's oldest flogs are deleted.</p>
+  <div class="table" tabindex="0" role="region" aria-label="Flogs size table">
+    <table>
+      <thead><tr><th scope="col">Section</th><th scope="col">Size</th><th scope="col">Of the maximum</th></tr></thead>
+      <tbody>
+        {% for name, size, share in sizes %}
+        <tr><th scope="row">{{ name }}</th><td>{{ size }}</td><td>{{ share }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+</section>
+{% endblock %}

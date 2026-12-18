@@ -1,0 +1,436 @@
+"""The webpage's routes. Read-only: it answers GET and HEAD, and opens no file to write."""
+
+import json
+import mimetypes
+import re
+import threading
+import time
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
+from hashlib import sha256
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
+from fastapi.responses import HTMLResponse, JSONResponse
+from jinja2 import DictLoader, Environment
+
+from my_siem.alerts import ALERTS, SEVERITY_SCALE
+from my_siem.clock import local
+from my_siem.config import Config, Layout, from_json
+from my_siem.flogs.files import MB
+from my_siem.flogs.rollup import Rollup
+from my_siem.flogs.search import PAGE, Found, Searcher
+from my_siem.metrics import METRICS
+from my_siem.state import State
+from my_siem.version import VERSION
+from my_siem.web.charts import Series, line_chart
+from my_siem.web.filters import OVERVIEW, PERIODS, Filters, local_input
+from my_siem.web.format import fmt_at, fmt_bytes, fmt_duration, fmt_number
+from my_siem.web.rows import columns, row
+
+HERE = Path(__file__).parent
+VIEWS = ("logs", "alerts")
+REFRESH_SECONDS = 5
+# The backend reports every 5 seconds; silent for longer, it is stopped or stuck.
+STALE = 60.0
+THEME_COOKIE = "my_siem_theme"
+THEMES = ("dark", "light")
+SOURCE_NAMES = {
+    "auth_log": "auth.log",
+    "access_log": "access.log",
+    "audit_log": "audit.log",
+    "kern_log": "kern.log",
+    "packets": "Packet capture",
+    "flogs": "Flog files",
+}
+
+# Log contents are attacker-controlled: autoescape everything, run no inline script.
+HEADERS = {
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "same-origin",
+    "Cache-Control": "no-store",
+}
+
+
+def _assets() -> dict[str, tuple[bytes, str]]:
+    """Read once, before root is given up: the installation may be out of reach after."""
+    return {
+        p.name: (p.read_bytes(), mimetypes.guess_type(p.name)[0] or "text/plain")
+        for p in sorted((HERE / "static").iterdir())
+        if p.is_file()
+    }
+
+
+def _templates(assets: dict[str, tuple[bytes, str]]) -> Environment:
+    pages = {p.name: p.read_text("utf-8") for p in (HERE / "templates").glob("*.html")}
+    env = Environment(
+        loader=DictLoader(pages), autoescape=True, trim_blocks=True, lstrip_blocks=True
+    )
+    digest = sha256(b"".join(data for data, _ in assets.values())).hexdigest()
+    env.globals.update(
+        version=VERSION,
+        # Changes whenever a file does, so browsers drop their cached copy.
+        asset_version=digest[:12],
+        sections=[(OVERVIEW, "Overview"), *((m.id, m.title) for m in METRICS.values())],
+        refresh_seconds=REFRESH_SECONDS,
+    )
+    for name in pages:
+        env.get_template(name)
+    return env
+
+
+class _JsonFile[T]:
+    """A file the backend rewrites, parsed again only when it changed."""
+
+    def __init__(self, path: Path, parse: Callable[[Path], T], missing: T) -> None:
+        self._path, self._parse, self._value = path, parse, missing
+        self._lock = threading.Lock()
+        self._version: tuple[int, int] | None = None
+
+    def get(self) -> T:
+        with self._lock:
+            try:
+                st = self._path.stat()
+                if (st.st_ino, st.st_mtime_ns) != self._version:
+                    self._value = self._parse(self._path)
+                    self._version = (st.st_ino, st.st_mtime_ns)
+            except (OSError, ValueError, KeyError):
+                pass  # not written yet: keep what we have
+            return self._value
+
+
+@dataclass(frozen=True)
+class Notice:
+    text: str
+    link: tuple[str, str] | None = None  # text, path
+
+
+class Pages:
+    def __init__(self, layout: Layout, clock: Callable[[], float] = time.time) -> None:
+        self.assets = _assets()
+        self._env = _templates(self.assets)
+        self._clock = clock
+        self._searcher = Searcher(layout.flogs)
+        self._status: _JsonFile[dict[str, Any]] = _JsonFile(
+            layout.status, lambda p: dict(json.loads(p.read_text("utf-8"))), {}
+        )
+        self._counts: _JsonFile[dict[str, Rollup]] = _JsonFile(
+            layout.state, lambda p: State.load(p).counts, State().counts
+        )
+        self._cpu = (time.monotonic(), time.process_time())
+        self._cpu_percent = 0.0
+
+    # --- what the backend says ------------------------------------------------
+
+    def _alive(self, status: dict[str, Any]) -> bool:
+        return self._clock() - status.get("at", 0.0) < STALE
+
+    def _auditd(self) -> bool:
+        return bool(self._status.get().get("auditd"))
+
+    def _disabled(self, section: str) -> bool:
+        return section == "processes" and not self._auditd()
+
+    def _available(self) -> list[str]:
+        return [m for m in METRICS if m != "processes" or self._auditd()]
+
+    def _notices(self, section: str, alerts: bool) -> list[Notice]:
+        status = self._status.get()
+        notices = []
+        if not self._alive(status):
+            notices.append(
+                Notice("The siem's backend is not running: no new entry is recorded.")
+            )
+        elif status["activity"] != "running":
+            notices.append(
+                Notice(
+                    f"The siem is {status['activity']}: recent entries may be missing."
+                )
+            )
+        if not self._auditd():
+            text = {
+                "processes": "auditd is not enabled on this machine: processes are not "
+                "recorded, and this page is disabled until it runs.",
+                "user": "auditd is not enabled on this machine: only commands run "
+                "through sudo are listed.",
+                OVERVIEW: "auditd is not enabled on this machine: processes are not "
+                "included in the search.",
+            }.get(section)
+            if text:
+                notices.append(Notice(text))
+        if section in {"http", "https"} and status.get("access_log_scheme") is False:
+            notices.append(
+                Notice(
+                    "The web server's log does not tell http from https: every request "
+                    "is listed under HTTP until it uses the siem log format (see the "
+                    "README)."
+                )
+            )
+        if section == "https" and alerts:
+            notices.append(
+                Notice(
+                    "Alerts on https requests are raised with the http ones, and alerts "
+                    "on TLS connections with the packets: ",
+                    ("see both in the overview", "overview/alerts"),
+                )
+            )
+        return notices
+
+    # --- a section ------------------------------------------------------------
+
+    def search(self, f: Filters) -> Found:
+        if f.errors or self._disabled(f.section):
+            return Found()
+        return self._searcher.search(
+            f.metrics(self._available()), f.query(), skip=(f.page - 1) * PAGE
+        )
+
+    def _chart(self, f: Filters) -> dict[str, Any] | None:
+        """Entries over time, from the counts: only exact when time alone is filtered."""
+        window = f.window
+        if window is None or f.narrowed or f.errors:
+            return None
+        counts = self._counts.get()
+        tier = window.tier
+        per_metric = [
+            counts[m].buckets(tier, window.since(f.now), f.now)
+            for m in f.metrics(self._available())
+        ]
+        names = {name for m in METRICS.values() for name in m.activities}
+        wanted = {"alerts"} if f.alerts else names
+        totals = [
+            float(sum(n for b in same for k, n in b.counts.items() if k in wanted))
+            for same in zip(*per_metric, strict=True)
+        ]
+        if not any(totals):
+            return None
+        fmt = {"minute": "%H:%M", "hour": "%H:00", "day": "%a %d %b"}[window.unit]
+        labels = [local(b.start).strftime(fmt) for b in per_metric[0]]
+        what = "Alerts" if f.alerts else "Entries"
+        return line_chart(
+            f"{what} per {window.unit}",
+            f"{fmt_number(sum(totals))} in total. {f.describe()}, Paris time.",
+            labels,
+            [Series(what, "var(--series)", totals)],
+            fmt_number,
+        )
+
+    def fragment(self, f: Filters, root: str) -> str:
+        """The part of the page that is refreshed."""
+        disabled = self._disabled(f.section)
+        found = self.search(f)
+        first = (f.page - 1) * PAGE + 1
+        older = None
+        if found.reached is not None:
+            older = f.url(to=local_input(found.reached - 60), page="1")
+        return self._env.get_template("results.html").render(
+            f=f,
+            root=root,
+            view=VIEWS[f.alerts],
+            notices=self._notices(f.section, f.alerts),
+            disabled=disabled,
+            chart=None if disabled else self._chart(f),
+            columns=columns(f.section, f.alerts),
+            rows=[row(f.section, f.alerts, m, r) for m, r in found.rows],
+            first=first,
+            last=first + len(found.rows) - 1,
+            more=found.more,
+            reached=found.reached and fmt_at(float(found.reached)),
+            older=older,
+            updated=fmt_at(f.now),
+            event_url=self._event_url,
+        )
+
+    @staticmethod
+    def _event_url(event: str) -> str:
+        """The overview of one event, from its first entry on."""
+        found = re.match(r"^(?:sshd-\d+-(\d+)|audit-(\d+)-\d+)$", event)
+        at = float(found[1] or found[2]) if found else 0.0
+        return Filters(
+            OVERVIEW,
+            False,
+            {"event": event, "from": local_input(at), "page": "1"},
+        ).url()
+
+    def page(self, f: Filters, root: str, theme: str | None) -> str:
+        titles = dict(self._env.globals["sections"])  # type: ignore[call-overload]
+        metric = METRICS.get(f.section)
+        kinds = [a for a in ALERTS.values() if metric is None or a.metric == metric.id]
+        activities = [
+            (f"{m.title}: {label}" if metric is None else label, name)
+            for m in METRICS.values()
+            if metric is None or m is metric
+            for name, label in m.activities.items()
+        ]
+        config = self._config()
+        return self._env.get_template("section.html").render(
+            **self._layout(root, theme, f.section),
+            title=f"{titles[f.section]}: {VIEWS[f.alerts]}",
+            f=f,
+            view=VIEWS[f.alerts],
+            disabled=self._disabled(f.section),
+            periods=[(k, label) for k, (label, _) in PERIODS.items()],
+            metrics=METRICS.values() if metric is None else None,
+            has_user=metric is None or metric.has_user,
+            has_ip=metric is None or metric.has_ip,
+            activities=activities,
+            kinds=kinds,
+            details=[(a, a.how(config)) for a in kinds] if f.alerts else [],
+            scale=SEVERITY_SCALE,
+            results=self.fragment(f, root),
+            live=f.page == 1 and not f.values["to"] and not self._disabled(f.section),
+            fragment_url=f"{root}{f.section}/{VIEWS[f.alerts]}/fragment?{f.url()}",
+        )
+
+    def _config(self) -> Config:
+        """The backend's, as it runs: the file may have changed since."""
+        try:
+            return from_json(
+                Config(), self._status.get().get("config", {}), lambda _: None
+            )
+        except ValueError:
+            return Config()
+
+    def _layout(self, root: str, theme: str | None, current: str) -> dict[str, Any]:
+        """`root` leads from the page back to the app's root, so the links survive a
+        proxy that mounts it under a prefix."""
+        theme = theme if theme in THEMES else THEMES[0]
+        return {"root": root, "theme": theme, "current": current}
+
+    # --- the siem's own status ------------------------------------------------
+
+    def status(self, root: str, theme: str | None) -> str:
+        status, now = self._status.get(), self._clock()
+        wall, cpu = time.monotonic(), time.process_time()
+        if wall - self._cpu[0] >= 1:
+            self._cpu_percent = 100 * (cpu - self._cpu[1]) / (wall - self._cpu[0])
+            self._cpu = (wall, cpu)
+        sizes = status.get("flog_bytes", {})
+        cap = self._config().flog_max_mb * MB
+        alive = self._alive(status)
+        started = status.get("started_at", now)
+        return self._env.get_template("status.html").render(
+            **self._layout(root, theme, "status"),
+            title="Siem status",
+            notices=self._notices("status", False),
+            updated=fmt_at(now),
+            tiles=[
+                (
+                    "Backend CPU usage",
+                    f"{status.get('cpu_percent', 0):.1f}%" if alive else "stopped",
+                    "of one core, over the last seconds",
+                ),
+                (
+                    "Frontend CPU usage",
+                    f"{self._cpu_percent:.1f}%",
+                    "of one core, since this page was last opened",
+                ),
+                (
+                    "Running time",
+                    fmt_duration(now - started) if alive else "stopped",
+                    f"since {fmt_at(started)}" if alive else "",
+                ),
+                ("Flogs size", fmt_bytes(sum(sizes.values())), "all sections"),
+            ],
+            sizes=[
+                (
+                    m.title,
+                    fmt_bytes(sizes.get(m.id, 0)),
+                    f"{100 * sizes.get(m.id, 0) / cap:.1f}%",
+                )
+                for m in METRICS.values()
+            ],
+            cap=fmt_bytes(cap),
+            sources=[
+                (SOURCE_NAMES.get(name, name), s["status"], s["detail"])
+                for name, s in status.get("sources", {}).items()
+            ],
+        )
+
+
+def create_app(
+    layout: Layout,
+    allowed_hosts: Sequence[str],
+    clock: Callable[[], float] = time.time,
+) -> FastAPI:
+    pages = Pages(layout, clock)
+    # No docs page: it loads its scripts from another site.
+    app = FastAPI(title="my_siem", docs_url=None, redoc_url=None, openapi_url=None)
+    # Against DNS rebinding: a page whose name resolves to this host would otherwise
+    # be same-origin with it and could read the logs.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=list(allowed_hosts))
+
+    # Added last so it runs first.
+    @app.middleware("http")
+    async def read_only(
+        request: Request, call_next: Callable[[Request], Awaitable[Response]]
+    ) -> Response:
+        if request.method not in {"GET", "HEAD"}:
+            headers = {"Allow": "GET, HEAD"}
+            return JSONResponse({"detail": "read-only"}, 405, headers)
+        return await call_next(request)
+
+    def filters(request: Request, section: str, view: str) -> Filters:
+        if (section != OVERVIEW and section not in METRICS) or view not in VIEWS:
+            raise HTTPException(404, "no such page")
+        return Filters.read(section, view == "alerts", request.query_params, clock())
+
+    def html(text: str) -> HTMLResponse:
+        return HTMLResponse(text, headers=HEADERS)
+
+    @app.get("/")
+    def index(request: Request) -> HTMLResponse:
+        # Served in place: a redirect behind a proxy can lose the port.
+        theme = request.cookies.get(THEME_COOKIE)
+        return html(pages.page(filters(request, OVERVIEW, "logs"), "./", theme))
+
+    @app.get("/status")
+    def status(request: Request) -> HTMLResponse:
+        return html(pages.status("./", request.cookies.get(THEME_COOKIE)))
+
+    @app.get("/healthz")
+    def healthz() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.get("/static/{name}")
+    def static(name: str) -> Response:
+        if name not in pages.assets:
+            raise HTTPException(404, "no such file")
+        data, kind = pages.assets[name]
+        headers = {
+            "Cache-Control": "max-age=86400",
+            "X-Content-Type-Options": "nosniff",
+        }
+        return Response(data, media_type=kind, headers=headers)
+
+    @app.get("/api/{section}/{view}")
+    def api(request: Request, section: str, view: str) -> JSONResponse:
+        """The same search as the page, as JSON."""
+        f = filters(request, section, view)
+        if f.errors:
+            return JSONResponse({"errors": f.errors}, 422)
+        found = pages.search(f)
+        entries = [{"metric": m, **r} for m, r in found.rows]
+        reached = found.reached and local(found.reached).isoformat()
+        data = {"entries": entries, "more": found.more, "searched_back_to": reached}
+        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+    @app.get("/{section}/{view}")
+    def section(request: Request, section: str, view: str) -> HTMLResponse:
+        theme = request.cookies.get(THEME_COOKIE)
+        return html(pages.page(filters(request, section, view), "../", theme))
+
+    @app.get("/{section}/{view}/fragment")
+    def fragment(request: Request, section: str, view: str) -> HTMLResponse:
+        # Its links are relative to the page that shows it, not to this URL.
+        root = "./" if request.query_params.get("at") == "index" else "../"
+        return html(pages.fragment(filters(request, section, view), root))
+
+    return app

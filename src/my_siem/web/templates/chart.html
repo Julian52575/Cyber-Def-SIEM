@@ -1,0 +1,38 @@
+{% macro line_chart(c) %}
+<figure class="card chart">
+  <figcaption>
+    <h2>{{ c.title }}</h2>
+    <p class="muted">{{ c.subtitle }}</p>
+  </figcaption>
+  <div class="plot">
+    <div class="y-ticks" aria-hidden="true">
+      {% for t in c.y_ticks %}<span class="tick" style="bottom: {{ '%.2f' % t.pct }}%">{{ t.label }}</span>{% endfor %}
+    </div>
+    <svg viewBox="0 0 100 100" preserveAspectRatio="none" role="img" aria-label="{{ c.title }}. The table below has the same values.">
+      {% for t in c.y_ticks %}
+      <line class="{{ 'axis' if loop.first else 'grid' }}" x1="0" x2="100" y1="{{ '%.2f' % t.y }}" y2="{{ '%.2f' % t.y }}"/>
+      {% endfor %}
+      {% for col in c.columns %}
+      <rect class="hover" x="{{ '%.2f' % col.x }}" y="0" width="{{ '%.2f' % col.width }}" height="100"><title>{{ col.title }}</title></rect>
+      {% endfor %}
+      {% for s in c.series %}
+      <path class="line" d="{{ s.d }}" stroke="{{ s.color }}"/>
+      {% endfor %}
+    </svg>
+    <div class="x-ticks" aria-hidden="true">
+      {% for label in c.x_ticks %}<span class="tick">{{ label }}</span>{% endfor %}
+    </div>
+  </div>
+  <details id="chart-table">
+    <summary>Show as a table</summary>
+    <table>
+      <thead><tr><th scope="col">Time</th>{% for h in c.table.head %}<th scope="col">{{ h }}</th>{% endfor %}</tr></thead>
+      <tbody>
+        {% for row in c.table.rows %}
+        <tr>{% for cell in row %}<td>{{ cell }}</td>{% endfor %}</tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </details>
+</figure>
+{% endmacro %}

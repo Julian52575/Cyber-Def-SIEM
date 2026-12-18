@@ -1,13 +1,16 @@
-"""On-disk layout (config/ and logs/ under one root) and JSON config loading."""
+"""On-disk layout under one root, and the settings read from config/siem.json."""
 
 import json
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 DEFAULT_ROOT = Path("/etc/my_siem")
-CONFIG_FILE = "config.json"
+AUTO = "auto"
+JOURNALD = "journald"
+# The webpage has no login of its own: only the proxy in front of it may reach it.
+LISTEN_ADDRESS = "127.0.0.1"
 
 
 class ConfigError(Exception):
@@ -19,174 +22,305 @@ class Layout:
     root: Path
 
     @property
-    def general_config(self) -> Path:
-        return self.root / "config" / CONFIG_FILE
-
-    def command_config(self, command: str) -> Path:
-        return self.root / "config" / command / CONFIG_FILE
+    def config(self) -> Path:
+        return self.root / "config" / "siem.json"
 
     @property
-    def logs(self) -> Path:
+    def flogs(self) -> Path:
+        return self.root / "flogs"
+
+    @property
+    def state(self) -> Path:
+        """Counts, and how far each source was read."""
+        return self.root / "state" / "state.json"
+
+    @property
+    def status(self) -> Path:
+        """What the backend is doing, for the frontend."""
+        return self.root / "state" / "status.json"
+
+    @property
+    def lock(self) -> Path:
+        return self.root / "state" / "backend.lock"
+
+    @property
+    def prototype_config(self) -> Path:
+        return self.root / "config"
+
+    @property
+    def prototype_logs(self) -> Path:
         return self.root / "logs"
 
-    def log_dir(self, command: str) -> Path:
-        return self.logs / command
+
+def parse_ports(spec: str) -> frozenset[int]:
+    """Parse "22,221-229" into a set of ports."""
+    ports: set[int] = set()
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        low, _, high = part.partition("-")
+        start, end = int(low), int(high or low)
+        if not 0 < start <= end <= 65535:
+            raise ValueError(f"invalid port range: {part!r}")
+        ports.update(range(start, end + 1))
+    if not ports:
+        raise ValueError("no port given")
+    return frozenset(ports)
 
 
-@dataclass(frozen=True)
-class ConfigWarning:
-    event_name: str
-    message: str
-    path: Path
-
-
-class Fields:
-    """Typed, consuming access to a config object, so leftover keys can be reported."""
-
-    def __init__(self, data: dict[str, Any], path: Path) -> None:
-        self._data = dict(data)
-        self.path = path
-
-    def get[T](self, key: str, kind: type[T], default: T) -> T:
-        if key not in self._data:
-            return default
-        value = self.optional(key, kind)
-        if value is None:
-            raise ConfigError(f"{self.path}: {key!r} cannot be null")
-        return value
-
-    def optional[T](self, key: str, kind: type[T]) -> T | None:
-        value = self._data.pop(key, None)
-        if value is None:
-            return None
-        if kind is float and type(value) is int:
-            value = float(value)
-        # bool is a subclass of int, but true is not a valid port or threshold.
-        if not isinstance(value, kind) or (type(value) is bool and kind is not bool):
-            raise ConfigError(
-                f"{self.path}: {key!r} must be {kind.__name__}, got {value!r}"
-            )
-        return value
-
-    def raw(self, key: str) -> Any:
-        return self._data.pop(key, None)
-
-    def leftover(self) -> list[str]:
-        return sorted(self._data)
-
-
-class Defaults(Protocol):
-    def to_json(self) -> dict[str, Any]: ...
-
-
-def write_default_config(path: Path, default: Defaults) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    # "x": never clobber a file created between the read and this write.
-    with path.open("x", encoding="utf-8") as out:
-        json.dump(default.to_json(), out, indent=2)
-        out.write("\n")
-
-
-def load_config[C: Defaults](
-    path: Path,
-    from_json: Callable[[Fields], C],
-    default: C,
-    warnings: list[ConfigWarning],
-) -> C:
-    """Load `path`; when it does not exist, write `default` there and use it."""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except FileNotFoundError:
-        try:
-            write_default_config(path, default)
-        except OSError as e:
-            # Still runnable (e.g. no write access to /etc): defaults, not a crash.
-            message = f"no config at {path} and cannot create it ({e}), using defaults"
-            warnings.append(ConfigWarning("siem.config.missing", message, path))
-        else:
-            message = f"no config at {path}, created it with the defaults"
-            warnings.append(ConfigWarning("siem.config.created", message, path))
+def ports_from_json(value: Any, default: frozenset[int]) -> frozenset[int]:
+    """The `ports` config key: a list of ints or a string like "22,221-229"."""
+    if value is None:
         return default
-    except OSError as e:
-        raise ConfigError(f"cannot read {path}: {e}") from e
-
-    try:
-        data = json.loads(text)
-    except json.JSONDecodeError as e:
-        raise ConfigError(f"{path}: invalid JSON: {e}") from e
-    if not isinstance(data, dict):
-        raise ConfigError(f"{path}: expected a JSON object")
-
-    fields = Fields(data, path)
-    try:
-        config = from_json(fields)
-    except ValueError as e:
-        raise ConfigError(f"{path}: {e}") from e
-    for key in fields.leftover():
-        warnings.append(
-            ConfigWarning(
-                "siem.config.unknown_key", f"{path}: ignoring unknown key {key!r}", path
-            )
-        )
-    return config
+    if isinstance(value, str):
+        return parse_ports(value)
+    if isinstance(value, list) and all(type(p) is int for p in value):
+        return parse_ports(",".join(map(str, value)))
+    raise ValueError(
+        f'ports must be a list of ints or a string like "22,221-229", got {value!r}'
+    )
 
 
-def check_port(port: int) -> int:
-    if not 0 <= port <= 65535:
-        raise ValueError(f"invalid port: {port}")
-    return port
+def _positive(config: Any, *names: str) -> None:
+    for name in names:
+        if getattr(config, name) <= 0:
+            raise ValueError(f"{name!r} must be positive")
 
 
 @dataclass(frozen=True)
-class GeneralConfig:
-    stdout: bool = False
-    log: bool = True
-    api: bool = False
-    # Loopback by default: the API exposes users and addresses.
-    api_host: str = "127.0.0.1"
-    api_port: int = 8080
-    # Names the browser may use to reach the API; `api_host` is always allowed too.
-    api_allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1", "::1")
-    # Per command; as far back as the longest time filter.
-    log_max_age_days: int = 100
-    log_max_size_mb: int = 1024
+class SourcesConfig:
+    """A path, "journald", or "auto": the usual file if it exists, else journald."""
+
+    auth_log: str = AUTO
+    kern_log: str = AUTO
+    # "auto": nginx's, else Apache's.
+    access_log: str = AUTO
+    audit_log: str = "/var/log/audit/audit.log"
 
     def __post_init__(self) -> None:
-        check_port(self.api_port)
-        for name in ("log_max_age_days", "log_max_size_mb"):
-            if getattr(self, name) <= 0:
-                raise ValueError(f"{name!r} must be positive")
+        for f in fields(self):
+            if not getattr(self, f.name):
+                raise ValueError(f"{f.name!r} cannot be empty")
 
-    @classmethod
-    def from_json(cls, f: Fields) -> "GeneralConfig":
-        hosts = f.raw("api_allowed_hosts")
-        if hosts is None:
-            hosts = cls.api_allowed_hosts
-        elif isinstance(hosts, list) and all(isinstance(h, str) for h in hosts):
-            hosts = tuple(hosts)
-        else:
-            raise ValueError(
-                f"'api_allowed_hosts' must be a list of strings, got {hosts!r}"
-            )
-        return cls(
-            stdout=f.get("stdout", bool, cls.stdout),
-            log=f.get("log", bool, cls.log),
-            api=f.get("api", bool, cls.api),
-            api_host=f.get("api_host", str, cls.api_host),
-            api_port=f.get("api_port", int, cls.api_port),
-            api_allowed_hosts=hosts,
-            log_max_age_days=f.get("log_max_age_days", int, cls.log_max_age_days),
-            log_max_size_mb=f.get("log_max_size_mb", int, cls.log_max_size_mb),
+
+@dataclass(frozen=True)
+class SshConfig:
+    fail_threshold: int = 5
+    window: float = 60.0
+    # How long a brute force makes a later login from the same address suspicious.
+    bruteforce_memory: float = 3600.0
+    # Who may use ssh. With both empty, `ssh_forbidden_login` cannot be evaluated.
+    allowed_users: tuple[str, ...] = ()
+    allowed_groups: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        _positive(self, "fail_threshold", "window", "bruteforce_memory")
+
+
+@dataclass(frozen=True)
+class HttpConfig:
+    """Shared by http and https: both are read from the same access log."""
+
+    request_threshold: int = 100
+    error_threshold: int = 20
+    window: float = 60.0
+
+    def __post_init__(self) -> None:
+        _positive(self, "request_threshold", "error_threshold", "window")
+
+
+@dataclass(frozen=True)
+class UserConfig:
+    # PAM services that open real logins; sudo and cron open sessions too.
+    login_services: tuple[str, ...] = ("sshd", "login")
+    admin_groups: tuple[str, ...] = ("adm", "admin", "docker", "root", "sudo", "wheel")
+    failed_commands_threshold: int = 3
+    failed_commands_window: float = 60.0
+    failed_passwords_threshold: int = 2
+    failed_passwords_window: float = 300.0
+    # Regular expressions searched in the commands run through sudo.
+    sensitive_commands: tuple[str, ...] = (
+        r"/etc/sudoers|\bvisudo\b",
+        r"\bauthorized_keys\b",
+        r"/var/log(/|\s|$)",
+        r"\bmy_siem\b",
+    )
+
+    def __post_init__(self) -> None:
+        _positive(
+            self,
+            "failed_commands_threshold",
+            "failed_commands_window",
+            "failed_passwords_threshold",
+            "failed_passwords_window",
         )
 
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "stdout": self.stdout,
-            "log": self.log,
-            "api": self.api,
-            "api_host": self.api_host,
-            "api_port": self.api_port,
-            "api_allowed_hosts": list(self.api_allowed_hosts),
-            "log_max_age_days": self.log_max_age_days,
-            "log_max_size_mb": self.log_max_size_mb,
-        }
+
+@dataclass(frozen=True)
+class ProcessesConfig:
+    web_users: tuple[str, ...] = ("www-data",)
+    shells: tuple[str, ...] = ("sh", "bash", "dash", "zsh", "ksh", "ash", "fish")
+
+
+@dataclass(frozen=True)
+class PacketConfig:
+    enabled: bool = True
+    # None: every interface.
+    interface: str | None = None
+    ssh_ports: frozenset[int] = frozenset({22})
+    http_ports: frozenset[int] = frozenset({80})
+    https_ports: frozenset[int] = frozenset({443})
+    ssh_conn_threshold: int = 20
+    https_conn_threshold: int = 100
+    window: float = 60.0
+
+    def __post_init__(self) -> None:
+        _positive(self, "ssh_conn_threshold", "https_conn_threshold", "window")
+
+
+@dataclass(frozen=True)
+class Config:
+    port: int = 8080
+    # Host names the page answers to (against DNS rebinding): add the proxy's.
+    allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
+    # Runs the frontend, and its group reads the flogs. Only used when started as root.
+    user: str = "my_siem"
+    # Per metric: past `flog_max_mb`, the oldest files go until `flog_keep_mb` are left.
+    flog_max_mb: int = 1024
+    flog_keep_mb: int = 900
+    sources: SourcesConfig = field(default_factory=SourcesConfig)
+    ssh: SshConfig = field(default_factory=SshConfig)
+    http: HttpConfig = field(default_factory=HttpConfig)
+    user_activity: UserConfig = field(default_factory=UserConfig)
+    processes: ProcessesConfig = field(default_factory=ProcessesConfig)
+    packet: PacketConfig = field(default_factory=PacketConfig)
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.port <= 65535:
+            raise ValueError(f"invalid port: {self.port}")
+        _positive(self, "flog_max_mb", "flog_keep_mb")
+        if self.flog_keep_mb > self.flog_max_mb:
+            raise ValueError("'flog_keep_mb' cannot be above 'flog_max_mb'")
+
+
+def to_json(config: Any) -> dict[str, Any]:
+    data: dict[str, Any] = {}
+    for f in fields(config):
+        value = getattr(config, f.name)
+        if is_dataclass(value):
+            value = to_json(value)
+        elif isinstance(value, (tuple, frozenset)):
+            value = sorted(value) if isinstance(value, frozenset) else list(value)
+        data[f.name] = value
+    return data
+
+
+def _convert(name: str, value: Any, default: Any) -> Any:
+    """`value` as the type of `default`, or ValueError."""
+    if isinstance(default, frozenset):
+        return ports_from_json(value, default)
+    if isinstance(default, tuple):
+        if isinstance(value, list) and all(isinstance(v, str) for v in value):
+            return tuple(value)
+        raise ValueError(f"{name!r} must be a list of strings, got {value!r}")
+    if default is None:  # the only optional setting is a name
+        if value is None or isinstance(value, str):
+            return value
+        raise ValueError(f"{name!r} must be a string or null, got {value!r}")
+    if type(default) is float and type(value) is int:
+        return float(value)
+    # By exact type: bool is a subclass of int, but true is not a valid threshold.
+    if type(value) is not type(default):
+        raise ValueError(f"{name!r} must be {type(default).__name__}, got {value!r}")
+    return value
+
+
+def from_json[C](
+    default: C, data: Any, unknown: Callable[[str], None], prefix: str = ""
+) -> C:
+    """`default` with the keys of `data` applied; ValueError on a wrong one."""
+    if not isinstance(data, dict):
+        raise ValueError(f"{prefix.rstrip('.') or 'the file'} must be a JSON object")  # noqa: TRY004 -- reported with the other bad values
+    known = {f.name: getattr(default, f.name) for f in fields(default)}  # type: ignore[arg-type]
+    values: dict[str, Any] = {}
+    for key, value in data.items():
+        if key not in known:
+            unknown(prefix + key)
+        elif is_dataclass(known[key]):
+            values[key] = from_json(known[key], value, unknown, f"{prefix}{key}.")
+        else:
+            values[key] = _convert(prefix + key, value, known[key])
+    return type(default)(**{**known, **values})
+
+
+# Prototype setting (file, key) -> where it lives now.
+_PROTOTYPE_KEYS = {
+    ("config.json", "api_port"): ("port",),
+    ("config.json", "api_allowed_hosts"): ("allowed_hosts",),
+    ("ssh/config.json", "auth_log"): ("sources", "auth_log"),
+    ("ssh/config.json", "fail_threshold"): ("ssh", "fail_threshold"),
+    ("ssh/config.json", "window"): ("ssh", "window"),
+    ("ssh/config.json", "ports"): ("packet", "ssh_ports"),
+    ("ssh/config.json", "interface"): ("packet", "interface"),
+    ("ssh/config.json", "conn_threshold"): ("packet", "ssh_conn_threshold"),
+    ("http/config.json", "access_log"): ("sources", "access_log"),
+    ("http/config.json", "request_threshold"): ("http", "request_threshold"),
+    ("http/config.json", "error_threshold"): ("http", "error_threshold"),
+    ("http/config.json", "window"): ("http", "window"),
+    ("http/config.json", "ports"): ("packet", "http_ports"),
+    ("https/config.json", "ports"): ("packet", "https_ports"),
+    ("https/config.json", "conn_threshold"): ("packet", "https_conn_threshold"),
+    ("https/config.json", "window"): ("packet", "window"),
+}
+
+
+def prototype_settings(folder: Path) -> dict[str, Any]:
+    """The prototype's settings that still exist, under their new names."""
+    data: dict[str, Any] = {}
+    for (name, key), target in _PROTOTYPE_KEYS.items():
+        try:
+            old = json.loads((folder / name).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(old, dict) and old.get(key) is not None:
+            section = data
+            for part in target[:-1]:
+                section = section.setdefault(part, {})
+            section[target[-1]] = old[key]
+    return data
+
+
+def load_config(layout: Layout, warn: Callable[[str], None]) -> Config:
+    """Read config/siem.json; when missing, write it, taking over the prototype's."""
+    path = layout.config
+
+    def unknown(key: str) -> None:
+        warn(f"{path}: ignoring unknown key {key!r}")
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        try:
+            config = from_json(
+                Config(), prototype_settings(layout.prototype_config), unknown
+            )
+        except ValueError as e:
+            raise ConfigError(f"prototype settings: {e}") from e
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            # "x": never clobber a file created between the read and this write.
+            with path.open("x", encoding="utf-8") as out:
+                out.write(json.dumps(to_json(config), indent=2) + "\n")
+            warn(f"no config at {path}, created it")
+        except OSError as e:
+            warn(f"no config at {path} and cannot create it ({e}), using defaults")
+        return config
+    except OSError as e:
+        raise ConfigError(f"cannot read {path}: {e}") from e
+    except json.JSONDecodeError as e:
+        raise ConfigError(f"{path}: invalid JSON: {e}") from e
+    try:
+        return from_json(Config(), data, unknown)
+    except ValueError as e:
+        raise ConfigError(f"{path}: {e}") from e

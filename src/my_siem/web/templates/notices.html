@@ -1,0 +1,5 @@
+{% macro show(notices, root) %}
+{% for n in notices %}
+<p class="notice"><strong>Warning:</strong> {{ n.text }}{% if n.link %}<a href="{{ root }}{{ n.link[1] }}">{{ n.link[0] }}</a>.{% endif %}</p>
+{% endfor %}
+{% endmacro %}
