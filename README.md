@@ -443,6 +443,7 @@ config/, flogs/, state/   written when run with --path . (git-ignored)
 tests/         pytest suite
 docs/          ADR, audit, server inventory
 .githooks/     local git hooks
+.sast/         Semgrep scan script and its notes
 .github/       CI workflows, issue/PR templates, rulesets
 ```
 
@@ -455,10 +456,12 @@ docs/          ADR, audit, server inventory
 | `just run [args...]`   | Run the SIEM CLI, forwarding any arguments          |
 | `just fmt`             | Format `src` and `tests` with ruff                  |
 | `just lint`            | Lint `src` and `tests` with ruff                    |
-| `just check`           | Run every check below, in order                     |
+| `just check`           | Run the lint, type and test checks, in order        |
 | `just check-lint`      | Lint `src` and `tests` with ruff, auto-fixing       |
 | `just check-typecheck` | Type-check `src` with mypy                          |
 | `just check-test`      | Run the pytest suite                                |
+| `just check-sast [tool]` | Scan the repo with [Semgrep](#security-scan) (`tool`: `docker` by default, or `podman`) |
+| `just check-sast-report` | Print the last Semgrep report again                |
 | `just set-githooks`    | Use `.githooks/` as the git hooks directory         |
 | `just codetags`        | List the code's [annotations](#code-annotations) (`TODO`, `FIXME`, `HACK`, `PERF`, `SECURITY`) |
 | `just build`           | Build a standalone binary at `dist/my_siem`, skipped when no source changed |
@@ -504,6 +507,13 @@ Rerun just that test with `uv run pytest tests/test_x.py::test_name -x`, and add
 to see `print` output. Fix the code, not the test, unless the expected
 behaviour changed. Exit code 5 means no test was collected: check file and function
 names start with `test_`. See [tests/README.md](tests/README.md) for writing tests.
+
+#### Security scan
+
+`just check-sast` scans the repo with [Semgrep](https://semgrep.dev/docs/), using the same image
+and script as the `ci-sast` workflow. It needs Docker and network access, so `just check` and
+the git hooks leave it out. An error fails it; a warning is only reported. See
+[.sast/README.md](.sast/README.md) for what is scanned and how to silence a false positive.
 
 ## Contributing
 

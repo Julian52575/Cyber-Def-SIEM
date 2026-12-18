@@ -76,6 +76,8 @@ def _assets() -> dict[str, tuple[bytes, str]]:
 
 def _templates(assets: dict[str, tuple[bytes, str]]) -> Environment:
     pages = {p.name: p.read_text("utf-8") for p in (HERE / "templates").glob("*.html")}
+    # Not Flask, and autoescape is on.
+    # nosemgrep: python.flask.security.xss.audit.direct-use-of-jinja2.direct-use-of-jinja2
     env = Environment(
         loader=DictLoader(pages), autoescape=True, trim_blocks=True, lstrip_blocks=True
     )

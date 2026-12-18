@@ -123,6 +123,8 @@ class FlogStore:
             if p == self.root or self.root in p.parents:
                 if not p.is_dir():
                     p.mkdir(parents=True)
+                # The my_siem group must enter the folder to read the flogs.
+                # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
                 os.chmod(p, 0o750)
                 if self._gid is not None:
                     os.chown(p, -1, self._gid)
