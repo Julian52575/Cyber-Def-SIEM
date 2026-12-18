@@ -1,11 +1,10 @@
-from typing import Any
-
 import pytest
 from scapy.layers.inet import IP, TCP
 from scapy.packet import Packet, Raw
 
-from my_siem import net
-from my_siem.net import ConnKind, ConnTracker, bpf_filter, parse_ports, run_sniffer
+from my_siem.config import parse_ports
+from my_siem.wire import net
+from my_siem.wire.net import ConnKind, ConnTracker, bpf_filter
 
 CLIENT = ("10.0.0.5", 50122)
 SERVER = ("10.0.0.1", 22)
@@ -28,12 +27,14 @@ def test_tracks_connection_from_syn_to_fin() -> None:
     tracker = ConnTracker(frozenset({22}))
 
     opened = tracker.handle(to_server("S"), now=100.0)
-    assert opened is not None and opened.kind is ConnKind.OPENED
+    assert opened is not None
+    assert opened.kind is ConnKind.OPENED
     assert tracker.handle(to_client("SA"), now=100.1) is None
     assert tracker.handle(to_server("PA", b"SSH-2.0-OpenSSH\r\n"), now=101.0) is None
 
     closed = tracker.handle(to_client("FA"), now=130.0)
-    assert closed is not None and closed.kind is ConnKind.CLOSED
+    assert closed is not None
+    assert closed.kind is ConnKind.CLOSED
     assert closed.duration == pytest.approx(30.0)
     assert closed.conn.packets == 4
     assert not closed.reset
@@ -44,7 +45,8 @@ def test_reset_closes_connection() -> None:
     tracker = ConnTracker(frozenset({22}))
     tracker.handle(to_server("S"), now=0.0)
     closed = tracker.handle(to_client("R"), now=0.1)
-    assert closed is not None and closed.reset
+    assert closed is not None
+    assert closed.reset
 
 
 def test_ignores_other_ports_and_mid_stream_packets() -> None:
@@ -68,17 +70,11 @@ def test_bpf_filter_lists_every_port() -> None:
     assert bpf_filter(frozenset({222, 22})) == "tcp port 22 or tcp port 222"
 
 
-class _Sink:
-    def emit(self, *args: Any, **kwargs: Any) -> None: ...
-
-    def source(self, name: str, status: str, detail: str) -> None: ...
-
-
-def test_run_sniffer_passes_the_interface_to_scapy(
+def test_a_syn_flood_does_not_grow_the_table_forever(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    seen: dict[str, Any] = {}
-    monkeypatch.setattr(net, "sniff", lambda **kw: seen.update(kw))
-    run_sniffer(_Sink(), _Sink(), "ssh", "eth0", frozenset({22}), lambda _: None)  # type: ignore[arg-type]
-    assert seen["iface"] == "eth0"
-    assert seen["filter"] == "tcp port 22"
+    monkeypatch.setattr(net, "MAX_FLOWS", 3)
+    tracker = ConnTracker(frozenset({22}))
+    for port in range(1, 6):
+        tracker.handle(IP() / TCP(sport=port, dport=22, flags="S"), now=0.0)
+    assert [key[1] for key in tracker.flows] == [3, 4, 5]

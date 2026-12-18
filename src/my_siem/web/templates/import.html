@@ -1,0 +1,36 @@
+{% set titles = {
+  "waiting": "Waiting for the siem to catch up",
+  "estimating": "Estimating",
+  "estimated": "Estimate, nothing is imported yet",
+  "importing": "Importing",
+  "done": "Last import",
+  "failed": "The last one failed",
+} %}
+<div id="import-state" data-job="{{ job.id }}" data-state="{{ job.state }}"{% if active %} data-active{% endif %}>
+  {% if job %}
+  <h3>{{ titles[job.state] }}</h3>
+  <p class="muted">{{ span }}</p>
+  {% if job.error %}<p class="error">{{ job.error }}</p>{% endif %}
+  {% if reports %}
+  <section class="table" aria-label="Import table">
+    <table>
+      <thead><tr><th scope="col">Source</th><th scope="col">File</th><th scope="col">Entries read</th><th scope="col">New</th><th scope="col">Size of the new ones</th></tr></thead>
+      <tbody>
+        {% for r in reports %}
+        <tr><th scope="row">{{ r.name }}</th><td class="wrap">{{ r.path }}{% if r.error %} <span class="error">Not read: {{ r.error }}</span>{% endif %}</td><td>{{ r.read }}</td><td>{{ r.new }}</td><td>{{ r.size }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </section>
+  {% endif %}
+  {% for text in job.warnings %}<p class="notice"><strong>Warning:</strong> {{ text }}</p>{% endfor %}
+  {% if job.state == "estimated" %}
+  {% if new %}
+  <p>About {{ packed }} once compressed.</p>
+  <p><button type="button" id="import-go" class="primary">Import {{ new }} new entr{{ "y" if new == 1 else "ies" }}</button></p>
+  {% else %}
+  <p>Nothing new to import.</p>
+  {% endif %}
+  {% endif %}
+  {% endif %}
+</div>

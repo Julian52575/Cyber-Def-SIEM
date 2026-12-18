@@ -1,267 +1,242 @@
 import gzip
 import json
-import time
-from pathlib import Path
+import shutil
+from dataclasses import replace
+from typing import Any
 
 import pytest
+from conftest import NOW, Siem, access, syslog
 
-from my_siem.clock import HOUR, hour_start, local
-from my_siem.detect import RateDetector
-from my_siem.http.command import HttpConfig, HttpWatcher
-from my_siem.http.command import count_keys as http_keys
-from my_siem.http.command import import_source as http_source
-from my_siem.http.command import new_state as http_state
-from my_siem.http.wire import parse_request
-from my_siem.logs import LogManager, Retention, Window
-from my_siem.logs.files import add_to_closed_hour, list_logs, log_name
-from my_siem.logs.importer import IMPORTED, ImportBusy, Importer, ImportJob, import_span
-from my_siem.logs.reader import FileReader
-from my_siem.ssh.log import AuthEvent, AuthKind
-from my_siem.ssh.monitor import SshMonitorConfig, new_state, report_auth
-from my_siem.ssh.monitor import import_source as ssh_source
+from my_siem.config import SshConfig
+from my_siem.flogs.files import list_flogs
+from my_siem.sources.journal import JournalHistory
 
-KEEP = Retention(max_age_days=100, max_size_mb=100)
-# Fixed for the whole test, so the current hour cannot change halfway through.
-NOW = time.time()
-HOUR_NOW = hour_start(NOW)
-T1 = HOUR_NOW - 2 * HOUR + 60  # two closed hours back
-T2 = HOUR_NOW - HOUR + 120  # the last closed hour
+DAY = 86400.0
 
 
-def clock() -> float:
-    return NOW
+def failed(at: float, port: int = 1) -> str:
+    text = f"Failed password for root from 10.0.0.6 port {port} ssh2"
+    return syslog(at, "sshd[9]", text)
 
 
-def sshd(at: float, msg: str, pid: int = 100) -> str:
-    return f"{local(at).isoformat()} host sshd[{pid}]: {msg}\n"
+def new(job: dict[str, Any]) -> list[int]:
+    return [r["new"] for r in job["reports"]]
 
 
-def access(at: float, ip: str, request: str, status: int) -> str:
-    stamp = local(at).strftime("%d/%b/%Y:%H:%M:%S %z")
-    return f'{ip} - - [{stamp}] "{request}" {status} 12 "-" "curl/8.5"\n'
+def day_count(siem: Siem, metric: str, name: str) -> int:
+    assert siem.backend is not None
+    days = siem.backend.state.counts[metric].to_json(siem.clock.now)["day"]
+    return sum(d.get(name, 0) for d in days.values())
 
 
-def records(logs: LogManager) -> list[dict[str, object]]:
-    assert logs.folder is not None
-    out = []
-    for f in list_logs(logs.folder, logs.command):
-        opener = gzip.open if f.compressed else open
-        with opener(f.path, "rt") as lines:
-            out += [r for r in map(json.loads, lines) if "event_name" in r]
-    return out
+def restored(siem: Siem, *lines: str) -> None:
+    """An old rotated copy, put back while the siem runs."""
+    (siem.var / "auth.log.5.gz").write_bytes(gzip.compress("".join(lines).encode()))
 
 
-def wait(job: ImportJob) -> ImportJob:
-    deadline = time.monotonic() + 5
-    while job.state == "running":
-        assert time.monotonic() < deadline, "import still running"
-        time.sleep(0.01)
-    return job
+def test_nothing_is_added_when_the_siem_has_it_all(siem: Siem) -> None:
+    siem.append("auth.log", *[failed(NOW - 60 + i) for i in range(7)])
+    siem.append("access.log", *[access(NOW - 50, "/.env", 404)] * 3)
+    siem.start()
+    before = siem.names()
+    job = siem.estimate("auth_log", "access_log")
+    assert (job["state"], new(job)) == ("estimated", [0, 0])
+    assert [r["read"] for r in job["reports"]] == [8, 6]
+    job = siem.import_all()
+    assert (job["state"], new(job)) == ("done", [0, 0])
+    assert siem.names() == before
 
 
-@pytest.fixture
-def ssh(tmp_path: Path) -> tuple[LogManager, Importer, Path]:
-    auth = tmp_path / "auth.log"
-    auth.write_text(
-        sshd(T1, "Failed password for root from 203.0.113.9 port 4242 ssh2")
-        + sshd(T1 + 1, "Failed password for root from 203.0.113.9 port 4243 ssh2")
-        + sshd(T2, "Accepted publickey for alice from 10.0.0.5 port 50122 ssh2")
-        # The current hour belongs to the running command: never imported.
-        + sshd(HOUR_NOW, "Accepted publickey for bob from 10.0.0.6 port 50123 ssh2")
+def test_a_restored_copy_is_imported_once(siem: Siem) -> None:
+    siem.append("auth.log", failed(NOW))
+    siem.start()
+    restored(siem, *[failed(NOW - DAY + i) for i in range(6)])
+    job = siem.estimate("auth_log")
+    assert new(job) == [7]  # six failures and their alert
+    assert job["packed"] > 0
+    assert len(siem.flogs("ssh")) == 1  # an estimate writes nothing
+    siem.ask(action="import", estimate=job["id"])
+    assert len(siem.flogs("ssh", "login_failure")) == 7
+    assert siem.alerts() == ["ssh_bruteforce"]
+    assert day_count(siem, "ssh", "siem.ssh.login_failure") == 7
+    assert day_count(siem, "ssh", "alerts") == 1
+
+    names = siem.names()
+    assert new(siem.import_all()) == [0, 0]
+    siem.restart()  # which reads the copies it does not know
+    assert siem.names() == names
+
+
+def test_only_the_period_is_imported(siem: Siem) -> None:
+    siem.append("auth.log", failed(NOW))
+    siem.start()
+    restored(siem, failed(NOW - 5 * DAY), failed(NOW - DAY), failed(NOW - 3600))
+    assert new(siem.estimate("auth_log", count=1)) == [1]  # since Paris midnight
+    assert new(siem.estimate("auth_log", count=2)) == [2]
+    assert new(siem.estimate("auth_log", unit="hour", count=1)) == [0]
+
+
+def test_deleted_flogs_come_back_and_are_not_counted_twice(siem: Siem) -> None:
+    siem.append("access.log", *[access(NOW - DAY + i) for i in range(5)])
+    siem.append("access.log", access(NOW))
+    siem.start()
+    assert day_count(siem, "http", "siem.http.request") == 6
+    shutil.rmtree(list_flogs(siem.layout.flogs, "http")[0].path.parent)
+    assert len(siem.flogs("http")) == 1
+    assert new(siem.import_all("access_log")) == [5]
+    assert len(siem.flogs("http")) == 6
+    assert day_count(siem, "http", "siem.http.request") == 6
+
+
+def test_a_new_setting_raises_its_alerts_on_past_entries(siem: Siem) -> None:
+    text = "Accepted password for bob from 10.0.0.5 port 22 ssh2"
+    siem.append("auth.log", syslog(NOW - 60, "sshd[7]", text))
+    siem.start()
+    siem.stop()
+    siem.config = replace(siem.config, ssh=SshConfig(allowed_users=("eve",)))
+    siem.start()
+    assert siem.alerts() == []
+    assert new(siem.import_all("auth_log")) == [1]
+    assert siem.alerts() == ["ssh_forbidden_login"]
+    assert new(siem.import_all("auth_log")) == [0]
+
+
+def test_an_edited_log_does_not_repeat_its_entries(siem: Siem) -> None:
+    lines = [failed(NOW - 90 + i, port=i + 1) for i in range(3)]
+    siem.append("auth.log", *lines)
+    siem.start()
+    (siem.var / "auth.log").write_text("".join(lines[1:]))  # every position moves
+    siem.turn()
+    siem.clock.now += 11
+    siem.turn()
+    siem.turn()
+    assert new(siem.import_all("auth_log")) == [0]
+
+
+def test_live_entries_go_on_and_are_not_taken_twice(siem: Siem) -> None:
+    siem.append("access.log", *[access(NOW - 100 + i / 100) for i in range(5000)])
+    backend = siem.start()
+    backend.importer.ask(
+        {
+            "id": "f" * 16,
+            "action": "estimate",
+            "sources": ["access_log"],
+            "unit": "day",
+            "count": 1,
+        }
     )
-    logs = LogManager("ssh", tmp_path / "logs" / "ssh", KEEP, clock=clock)
-    cfg = SshMonitorConfig(auth_log=str(auth), fail_threshold=2)
-    return logs, Importer({"ssh": logs}, {"ssh": ssh_source(cfg)}, clock), auth
+    siem.append("access.log", access(NOW))
+    backend.step()
+    assert backend.importer.job["state"] == "estimating"
+    assert len(siem.flogs("http", "siem.http.request")) == 5001
+    siem.turn()
+    assert new(backend.importer.job) == [0]
 
 
-def test_ssh_import_writes_closed_hours_with_alerts_and_counts(
-    ssh: tuple[LogManager, Importer, Path],
-) -> None:
-    logs, importer, _ = ssh
-
-    [report] = wait(importer.start(["ssh"], "hour", 3)).reports
-
-    assert report.error is None
-    assert (report.events, report.new, report.hours) == (4, 4, 2)
-    names = sorted(str(r["event_name"]) for r in records(logs))
-    assert names == [
-        "siem.alert.ssh_bruteforce",
-        "siem.ssh.login_failure",
-        "siem.ssh.login_failure",
-        "siem.ssh.login_success",
-    ]
-    assert all(r["attributes"][IMPORTED] for r in records(logs))  # type: ignore[index]
-    assert logs.folder is not None
-    closed = [f for f in list_logs(logs.folder, "ssh") if f.hour < HOUR_NOW]
-    assert [f.hour for f in closed] == [hour_start(T1), hour_start(T2)]
-    assert all(f.compressed for f in closed)
-    totals = logs.counts(Window("hour", 3))
-    assert sum(b.counts.get("siem.ssh.login_failure", 0) for b in totals) == 2
-    assert sum(b.counts.get("alerts", 0) for b in totals) == 1
-    [login] = logs.recent(("siem.ssh.login_success",), Window("hour", 3))
-    assert login["attributes"]["user.name"] == "alice"
-
-
-def test_importing_twice_writes_nothing_more(
-    ssh: tuple[LogManager, Importer, Path],
-) -> None:
-    logs, importer, _ = ssh
-    wait(importer.start(["ssh"], "hour", 3))
-    before = len(records(logs))
-
-    [again] = wait(importer.start(["ssh"], "hour", 3)).reports
-
-    assert (again.events, again.new, again.hours) == (4, 0, 0)
-    assert len(records(logs)) == before
-
-
-def test_events_the_command_already_logged_are_skipped(
-    ssh: tuple[LogManager, Importer, Path],
-) -> None:
-    logs, importer, _ = ssh
-    # As ssh's startup catch-up does: an old event, into the current hour's file.
-    state = new_state(SshMonitorConfig())
-    failure = AuthEvent(
-        AuthKind.LOGIN_FAILURE, "root", "203.0.113.9", 4242, 100, "password", T1
+def test_prototype_entries_are_recognised(siem: Siem) -> None:
+    line = syslog(
+        NOW - DAY, "sshd[7]", "Accepted password for bob from 10.0.0.5 port 22 ssh2"
     )
-    report_auth(logs.out, state, failure, RateDetector(99, 60))
-
-    [report] = importer.estimate(["ssh"], "hour", 3).reports
-
-    assert (report.events, report.new) == (4, 3)
-
-
-def test_estimate_measures_without_writing(
-    ssh: tuple[LogManager, Importer, Path],
-) -> None:
-    logs, importer, _ = ssh
-
-    job = importer.estimate(["ssh"], "hour", 3)
-
-    [report] = job.reports
-    assert job.state == "done"
-    assert report.new == 4
-    assert 0 < report.gz_bytes < report.raw_bytes
-    assert records(logs) == []
-    assert importer.job is None
-
-
-def test_a_span_shorter_than_the_events_leaves_the_older_ones(
-    ssh: tuple[LogManager, Importer, Path],
-) -> None:
-    _, importer, _ = ssh
-
-    [report] = importer.estimate(["ssh"], "hour", 1).reports
-
-    assert (report.events, report.new) == (1, 1)  # alice's login only
-
-
-def test_an_unreadable_source_is_reported_not_raised(
-    ssh: tuple[LogManager, Importer, Path],
-) -> None:
-    _, importer, auth = ssh
-    auth.unlink()
-
-    job = wait(importer.start(["ssh"], "hour", 3))
-
-    assert job.state == "failed"
-    assert "auth.log" in str(job.reports[0].error)
-
-
-def test_one_import_at_a_time(ssh: tuple[LogManager, Importer, Path]) -> None:
-    _, importer, _ = ssh
-    importer.job = ImportJob(import_span("hour", 1, NOW), [], NOW)
-
-    with pytest.raises(ImportBusy):
-        importer.start(["ssh"], "hour", 1)
-
-
-def test_bad_requests_are_refused(ssh: tuple[LogManager, Importer, Path]) -> None:
-    _, importer, _ = ssh
-
-    for commands, unit, count in [
-        ([], "hour", 1),
-        (["dummy"], "hour", 1),
-        (["ssh"], "minute", 1),
-        (["ssh"], "hour", 25),
-        (["ssh"], "day", 101),
-    ]:
-        with pytest.raises(ValueError):
-            importer.estimate(commands, unit, count)
-
-
-def test_days_stop_at_the_retention_age(tmp_path: Path) -> None:
-    logs = LogManager("ssh", tmp_path, Retention(max_age_days=7, max_size_mb=1))
-
-    assert Importer({"ssh": logs}, {}).max_count("day") == 7
-    assert Importer({"ssh": logs}, {}).max_count("hour") == 24
-
-
-def test_commands_without_log_files_cannot_import(tmp_path: Path) -> None:
-    logs = LogManager("ssh", None)
-    source = ssh_source(SshMonitorConfig(auth_log=str(tmp_path / "auth.log")))
-
-    assert Importer({"ssh": logs}, {"ssh": source}).sources == {}
-
-
-def test_http_import_skips_hours_the_sniffer_watched(tmp_path: Path) -> None:
-    log = tmp_path / "access.log"
-    log.write_text(
-        access(T1, "203.0.113.9", "GET /a HTTP/1.1", 200)
-        + access(T2, "203.0.113.9", "GET /.env HTTP/1.1", 404)
-    )
-    logs = LogManager("http", tmp_path / "logs", KEEP, http_keys, clock=clock)
-    cfg = HttpConfig(access_log=str(log))
-    req = parse_request(b"GET /a HTTP/1.1\r\nHost: x\r\n\r\n")
-    assert req is not None
-    HttpWatcher(logs.out, http_state(cfg), cfg).report_request(
-        req, ("203.0.113.9", 5555), ("10.0.0.1", 80), T1
-    )
-    importer = Importer({"http": logs}, {"http": http_source(cfg)}, clock)
-
-    [report] = wait(importer.start(["http"], "hour", 3)).reports
-
-    assert report.skipped_hours == 1
-    # The request, its response, and the alert for the .env probe.
-    assert report.new == 3
-    imported = [r for r in records(logs) if IMPORTED in r["attributes"]]  # type: ignore[operator]
-    assert {r["event_name"] for r in imported} == {
-        "siem.http.request",
-        "siem.http.response",
-        "siem.alert.http_suspicious_request",
+    folder = siem.layout.prototype_logs / "ssh"
+    folder.mkdir(parents=True)
+    record = {
+        "timestamp": line.split("+")[0] + "Z",
+        "severity_number": 9,
+        "severity_text": "INFO",
+        "event_name": "siem.ssh.login_success",
+        "body": "x",
+        "attributes": {
+            "user.name": "bob",
+            "client.address": "10.0.0.5",
+            "client.port": 22,
+            "process.pid": 7,
+        },
     }
-    request = next(r for r in imported if r["event_name"] == "siem.http.request")
-    assert request["body"] == "GET /.env from 203.0.113.9"
-    assert "client.port" not in request["attributes"]  # type: ignore[operator]
-    totals = logs.counts(Window("hour", 3))
-    assert sum(b.counts.get("status:4xx", 0) for b in totals) == 1
+    (folder / "ssh.a.jsonl").write_text(json.dumps(record) + "\n")
+    siem.append("auth.log", failed(NOW))
+    siem.start()
+    restored(siem, line)
+    assert new(siem.import_all("auth_log")) == [0]
 
 
-def test_records_added_to_a_gzipped_hour_are_read(tmp_path: Path) -> None:
-    hour = HOUR_NOW - HOUR
+def test_a_size_past_the_maximum_is_announced(siem: Siem) -> None:
+    siem.append("auth.log", failed(NOW))
+    backend = siem.start()
+    restored(siem, *[failed(NOW - DAY + i) for i in range(50)])
+    backend.store.max_bytes = 500
+    [warning] = siem.estimate("auth_log")["warnings"]
+    assert warning.startswith("SSH would pass its maximum size")
 
-    def line(user: str, at: float) -> bytes:
-        stamp = local(at).isoformat()
-        r = {"timestamp": stamp, "event_name": "siem.ssh.login_success", "body": user}
-        return (json.dumps(r, separators=(",", ":")) + "\n").encode()
 
-    add_to_closed_hour(
-        tmp_path, "ssh", hour, b'{"resource":{}}\n' + line("a", hour + 1)
+def test_an_unreadable_log_is_reported(siem: Siem) -> None:
+    siem.append("access.log", access(NOW))
+    siem.start()
+    job = siem.estimate("auth_log", "access_log")
+    assert job["state"] == "estimated"
+    assert "No such file" in job["reports"][0]["error"]
+    assert job["reports"][1]["read"] == 1
+
+
+@pytest.mark.parametrize(
+    "request_",
+    [
+        {},
+        {"action": "delete"},
+        {"action": "import", "estimate": "0" * 16},
+        {"action": "estimate", "sources": [], "unit": "day", "count": 1},
+        {"action": "estimate", "sources": ["/etc/shadow"], "unit": "day", "count": 1},
+        {"action": "estimate", "sources": ["auth_log"], "unit": "minute", "count": 1},
+        {"action": "estimate", "sources": ["auth_log"], "unit": "day", "count": 101},
+        {"action": "estimate", "sources": ["auth_log"], "unit": "day", "count": True},
+        {
+            "action": "estimate",
+            "sources": ["auth_log"],
+            "unit": "day",
+            "count": 1,
+            "id": "../../x",
+        },
+    ],
+)
+def test_the_backend_does_not_trust_the_request(
+    siem: Siem, request_: dict[str, Any]
+) -> None:
+    siem.start()
+    assert siem.ask(**request_) == {}
+
+
+def test_an_interrupted_import_is_reported_and_can_be_redone(siem: Siem) -> None:
+    siem.append("auth.log", failed(NOW))
+    siem.start()
+    restored(siem, *[failed(NOW - DAY + i / 100) for i in range(5000)])
+    job = siem.estimate("auth_log")
+    assert siem.backend is not None
+    siem.backend.importer.ask(
+        {"id": "a" * 16, "action": "import", "estimate": job["id"]}
     )
-    reader = FileReader(tmp_path, "ssh")
-    assert [r["body"] for r in reader.recent(("siem.ssh.",), hour)] == ["a"]
+    siem.backend.step()
+    siem.backend.step()
+    siem.crash()
+    # The restart reads the restored copy by itself, without repeating what was imported.
+    backend = siem.start()
+    assert backend.importer.job["state"] == "failed"
+    assert len(siem.flogs("ssh", "login_failure")) == 5001
+    assert new(siem.import_all("auth_log"))[0] == 0
 
-    add_to_closed_hour(tmp_path, "ssh", hour, line("b", hour + 2))
 
-    assert [r["body"] for r in reader.recent(("siem.ssh.",), hour)] == ["b", "a"]
-    assert [f.name for f in tmp_path.iterdir()] == [log_name("ssh", hour) + ".gz"]
-
-
-def test_a_closed_hour_not_gzipped_yet_is_appended_to(tmp_path: Path) -> None:
-    hour = HOUR_NOW - HOUR
-    plain = tmp_path / log_name("ssh", hour)
-    plain.write_text('{"cut short')
-
-    add_to_closed_hour(tmp_path, "ssh", hour, b'{"event_name":"x"}\n')
-
-    assert plain.read_text() == '{"cut short\n{"event_name":"x"}\n'
+def test_journald_is_read_to_its_end(tmp_path: Any, monkeypatch: Any) -> None:
+    entry = {
+        "MESSAGE": "x",
+        "__REALTIME_TIMESTAMP": "1",
+        "__CURSOR": "c",
+        "_PID": "1",
+    }
+    fake = tmp_path / "journalctl"
+    fake.write_text(f"#!/bin/sh\necho '{json.dumps(entry)}'\nexit ${{FAKE_EXIT:-0}}\n")
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path))
+    history = JournalHistory((), 0, 10)
+    assert [len(b) for b in history.batches()] == [1, 0]
+    monkeypatch.setenv("FAKE_EXIT", "1")
+    batches = JournalHistory((), 0, 10).batches()
+    with pytest.raises(OSError, match="exit 1"):
+        list(batches)

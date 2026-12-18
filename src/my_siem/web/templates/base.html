@@ -4,50 +4,32 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>{{ title }} · my_siem</title>
+  <link rel="icon" type="image/png" sizes="64x64" href="{{ root }}static/logo.png?v={{ asset_version }}">
   <link rel="stylesheet" href="{{ root }}static/style.css?v={{ asset_version }}">
-  <script src="{{ root }}static/live.js?v={{ asset_version }}" defer></script>
-  {%- block scripts %}{% endblock %}
+  <script src="{{ root }}static/live.js?v={{ asset_version }}" type="module"></script>
+  {% block scripts %}{% endblock %}
 </head>
 <body>
+  <a class="skip" href="#main">Skip to content</a>
   <header class="topbar">
-    <div class="topbar-inner">
+    <div class="inner">
       <strong>my_siem</strong>
-      <span class="muted">running {% for c in commands %}<code>{{ c }}</code>{{ ", " if not loop.last }}{% endfor %}</span>
-      <span id="live-status" class="muted">static page: JavaScript is off</span>
-      {#- Hidden until live.js runs: without it nothing polls. #}
-      <label id="poll" class="muted" hidden>refresh every
-        <select id="poll-every">
-          {%- for s in poll_choices %}
-          <option value="{{ s }}"{% if s * 1000 == every_ms %} selected{% endif %}>{{ s }} s</option>
-          {%- endfor %}
-        </select>
-      </label>
-      {#- Hidden until live.js runs: switching needs it. #}
-      <button type="button" id="theme-toggle" class="theme-button" hidden>Light mode</button>
-      {%- if help %}
-      {#- popovertarget opens it without JavaScript, so it works under the CSP and with scripts off. #}
-      <button type="button" class="help-button" popovertarget="help" aria-haspopup="dialog">Help</button>
-      {%- endif %}
+      {# Hidden until live.js runs: switching needs it. #}
+      <button type="button" id="theme-toggle" hidden>Light mode</button>
     </div>
-  </header>
-  <main>
-    <nav class="tabs" aria-label="Sections">
-      {%- for s in sections %}
-      <a href="{{ root }}ui/{{ s.id }}?{{ query }}"{% if s.id == current %} aria-current="page"{% endif %}>{{ s.title }}</a>
-      {%- endfor %}
-      <a class="tab-admin" href="{{ root }}ui/admin?{{ query }}"{% if current == "admin" %} aria-current="page"{% endif %}>Admin</a>
+    <nav class="inner sections" aria-label="Sections">
+      <ul>
+        {% for id, name in sections %}
+        <li><a href="{{ root }}{{ id }}/logs"{% if id == current %} aria-current="{{ 'page' if view == 'logs' else 'true' }}"{% endif %}>{{ name }}</a></li>
+        {% endfor %}
+        <li class="last"><a href="{{ root }}status"{% if current == "status" %} aria-current="page"{% endif %}>Siem status</a></li>
+      </ul>
     </nav>
-    {%- block content %}{% endblock %}
+  </header>
+  <main id="main" tabindex="-1">
+    <h1>{{ title }}</h1>
+    {% block content %}{% endblock %}
   </main>
-  <footer class="footer muted">my_siem {{ version }}</footer>
-  {%- if help %}
-  <div id="help" class="help" popover role="dialog" aria-label="{{ title }} help">
-    <div class="help-head">
-      <strong>{{ title }} help</strong>
-      <button type="button" popovertarget="help" popovertargetaction="hide">Close</button>
-    </div>
-    <article class="help-body">{{ help }}</article>
-  </div>
-  {%- endif %}
+  <footer class="inner muted">my_siem {{ version }}. Times are in Paris time.</footer>
 </body>
 </html>

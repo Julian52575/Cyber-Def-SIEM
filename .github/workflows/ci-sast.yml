@@ -1,11 +1,16 @@
 name: ci-sast
 
-# Static Application Security Testing with CodeQL (Python, the dashboard's JS + workflows).
+# Static Application Security Testing with CodeQL (Python, the dashboard's JS + workflows)
+# and Semgrep (the same files, plus templates and config).
 #
-#   guard            nothing runs on a draft or fork PR.
+#   guard            nothing runs on a draft or fork PR; SonarQube only runs when
+#                    the SONARQUBE_TOKEN secret is set.
 #   codeql           scans, writes a summary, and fails on any error-severity
 #                    alert. Nothing is uploaded to code scanning, so no Advanced
 #                    Security is needed.
+#   semgrep          scans with .sast/bin/semgrep.py, as `just check-sast` does,
+#                    and fails on any error-severity finding.
+#   sonarqube        SonarQube Cloud scan + Quality Gate. Setup: .sast/README.md.
 #   ci-sast-required single stable check to add to the branch ruleset once the
 #                    team relies on it.
 
@@ -34,6 +39,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       run: ${{ steps.check.outputs.run }}
+      sonar: ${{ steps.check.outputs.sonar }}
     steps:
       - uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
         with:
@@ -43,14 +49,18 @@ jobs:
         env:
           IS_FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
           IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+          HAS_SONAR: ${{ secrets.SONARQUBE_TOKEN != '' }}
         run: |
-          run=true
+          run=true sonar=true
           if [[ $IS_FORK == true ]]; then
             run=false; echo "Fork pull request -- SAST skipped."
           elif [[ $IS_DRAFT == true ]]; then
             run=false; echo "Draft pull request -- SAST runs once the PR is marked ready."
           fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
+          if [[ $HAS_SONAR != true ]]; then
+            sonar=false; echo "SONARQUBE_TOKEN not set -- SonarQube skipped (see .sast/README.md)."
+          fi
+          { echo "run=$run"; echo "sonar=$sonar"; } >> "$GITHUB_OUTPUT"
 
   codeql:
     name: CodeQL
@@ -120,11 +130,102 @@ jobs:
           path: codeql-results
           if-no-files-found: ignore
 
-  # Passes when every needed job succeeded or was skipped (draft/fork PRs);
+  semgrep:
+    name: Semgrep
+    needs: [guard]
+    if: needs.guard.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Scan and build the report
+        id: report
+        env:
+          SEMGREP_REPORT_DIR: semgrep-results
+        run: python3 .sast/bin/semgrep.py scan
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: semgrep-results
+          path: semgrep-results
+          if-no-files-found: ignore
+
+      - name: Enforce the gate
+        if: steps.report.outputs.gate == 'failed'
+        run: |
+          echo "::error::Semgrep found error-severity issues -- see the job summary"
+          exit 1
+
+  sonarqube:
+    name: SonarQube Cloud
+    needs: [guard]
+    if: needs.guard.outputs.run == 'true' && needs.guard.outputs.sonar == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The branch head, not the PR merge ref; full history for new-code
+          # and blame data.
+          ref: ${{ github.head_ref || github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-python # zizmor: ignore[self-repository] -- actionlint rejects `$/`
+
+      # SonarQube only imports coverage reports.
+      - name: Measure the test coverage
+        run: just check-coverage
+
+      - name: SonarQube scan
+        uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONARQUBE_TOKEN }}
+        with:
+          args: -Dproject.settings=.sast/sonar-project.properties
+
+      - name: Build the report
+        id: report
+        env:
+          SONAR_TOKEN: ${{ secrets.SONARQUBE_TOKEN }}
+          SONAR_SCOPE: >-
+            ${{ github.event_name == 'pull_request'
+                && format('pullRequest={0}', github.event.pull_request.number)
+                || format('branch={0}', github.ref_name) }}
+        run: bash .sast/bin/sonar-report.sh
+
+      - name: Upload the report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sonarqube-results
+          path: .sast/report/sonarqube
+          if-no-files-found: ignore
+
+      - name: Enforce the Quality Gate
+        if: steps.report.outputs.gate == 'failed'
+        run: |
+          echo "::error::SonarQube Quality Gate failed -- see the job summary"
+          exit 1
+
+  # Passes when every needed job succeeded or was skipped (draft/fork PRs, no token);
   # fails on failure/cancelled.
   ci-sast-required:
     if: always()
-    needs: [guard, codeql]
+    needs: [guard, codeql, semgrep, sonarqube]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

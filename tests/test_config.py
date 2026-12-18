@@ -1,115 +1,85 @@
 import json
-import os
+import logging
 from pathlib import Path
 
 import pytest
 
-from my_siem.config import (
-    ConfigError,
-    ConfigWarning,
-    GeneralConfig,
-    Layout,
-    load_config,
-)
-from my_siem.ssh.monitor import SshMonitorConfig
+from my_siem import main
+from my_siem.config import Config, ConfigError, Layout, load_config
 
 
-def write(path: Path, data: object) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data))
-    return path
+def load(root: Path, data: object | None = None) -> tuple[Config, list[str]]:
+    layout = Layout(root)
+    if data is not None:
+        layout.config.parent.mkdir(parents=True, exist_ok=True)
+        layout.config.write_text(data if isinstance(data, str) else json.dumps(data))
+    messages: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda r: messages.append(r.getMessage())  # type: ignore[method-assign]
+    logger = logging.getLogger("my_siem.config")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        return load_config(layout), messages
+    finally:
+        logger.removeHandler(handler)
 
 
-def test_layout_puts_each_command_in_its_own_folders() -> None:
-    layout = Layout(Path("/etc/my_siem"))
-    assert layout.general_config == Path("/etc/my_siem/config/config.json")
-    assert layout.command_config("ssh") == Path("/etc/my_siem/config/ssh/config.json")
-    assert layout.log_dir("ssh") == Path("/etc/my_siem/logs/ssh")
+def test_a_missing_config_is_written_then_read_back(tmp_path: Path) -> None:
+    config, warnings = load(tmp_path)
+    assert config == Config()
+    assert "created" in warnings[0]
+    assert load(tmp_path) == (config, [])
 
 
-def test_missing_config_is_created_with_the_defaults(tmp_path: Path) -> None:
-    warnings: list[ConfigWarning] = []
-    path = tmp_path / "config" / "ssh" / "config.json"
-
-    cfg = load_config(path, SshMonitorConfig.from_json, SshMonitorConfig(), warnings)
-
-    assert cfg == SshMonitorConfig()
-    assert [(w.event_name, w.path) for w in warnings] == [("siem.config.created", path)]
-    assert json.loads(path.read_text()) == SshMonitorConfig().to_json()
-
-
-def test_created_config_is_read_back_on_the_next_run(tmp_path: Path) -> None:
-    path = tmp_path / "config.json"
-    load_config(path, GeneralConfig.from_json, GeneralConfig(), [])
-    warnings: list[ConfigWarning] = []
-
-    cfg = load_config(path, GeneralConfig.from_json, GeneralConfig(), warnings)
-
-    assert cfg == GeneralConfig()
-    assert warnings == []
+def test_the_prototype_settings_are_taken_over(tmp_path: Path) -> None:
+    for name, data in {
+        "config.json": {"api_port": 9000, "api_host": "0.0.0.0"},
+        "ssh/config.json": {"ports": "22,221-222", "fail_threshold": 3},
+        "http/config.json": {"access_log": "/x.log"},
+    }.items():
+        path = tmp_path / "config" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data))
+    config, _ = load(tmp_path)
+    assert config.port == 9000
+    assert config.host == "127.0.0.1"  # exposing the page is never inherited
+    assert config.packet.ssh_ports == {22, 221, 222}
+    assert (config.ssh.fail_threshold, config.sources.access_log) == (3, "/x.log")
 
 
-@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores folder permissions")
-def test_unwritable_config_folder_falls_back_to_defaults(tmp_path: Path) -> None:
-    tmp_path.chmod(0o500)
-    path = tmp_path / "config" / "config.json"
-    warnings: list[ConfigWarning] = []
-
-    cfg = load_config(path, GeneralConfig.from_json, GeneralConfig(), warnings)
-
-    assert cfg == GeneralConfig()
-    assert [w.event_name for w in warnings] == ["siem.config.missing"]
-
-
-def test_partial_config_keeps_defaults_for_the_rest(tmp_path: Path) -> None:
-    path = write(tmp_path / "ssh.json", {"ports": [22, 2222], "window": 30})
-
-    cfg = load_config(path, SshMonitorConfig.from_json, SshMonitorConfig(), [])
-
-    assert cfg.ports == frozenset({22, 2222})
-    assert cfg.window == 30.0
-    assert cfg.fail_threshold == SshMonitorConfig().fail_threshold
-
-
-def test_ports_accept_a_range_string(tmp_path: Path) -> None:
-    path = write(tmp_path / "ssh.json", {"ports": "22,221-223"})
-    cfg = load_config(path, SshMonitorConfig.from_json, SshMonitorConfig(), [])
-    assert cfg.ports == frozenset({22, 221, 222, 223})
-
-
-def test_unknown_keys_are_warned_about(tmp_path: Path) -> None:
-    warnings: list[ConfigWarning] = []
-    path = write(tmp_path / "config.json", {"stdout": True, "colour": "red"})
-
-    cfg = load_config(path, GeneralConfig.from_json, GeneralConfig(), warnings)
-
-    assert cfg.stdout
-    assert [w.event_name for w in warnings] == ["siem.config.unknown_key"]
-    assert "'colour'" in warnings[0].message
+def test_partial_sections_keep_their_other_defaults(tmp_path: Path) -> None:
+    config, warnings = load(tmp_path, {"ssh": {"window": 30, "nope": 1}})
+    assert (config.ssh.window, config.ssh.fail_threshold) == (30.0, 5)
+    assert "'ssh.nope'" in warnings[0]
 
 
 @pytest.mark.parametrize(
     "data",
     [
-        {"fail_threshold": "5"},
-        {"fail_threshold": True},
-        {"fail_threshold": 0},
-        {"ports": [22, "ssh"]},
-        {"ports": "0"},
-        {"sniff_traffic": 1},
-        {"sniff_traffic": False, "read_auth_log": False},
-        {"auth_log": None},
+        "{",
+        [],
+        {"host": "bastion"},
+        {"host": ""},
+        {"port": "80"},
+        {"port": True},
+        {"port": 0},
+        {"port": 70000},
+        {"ssh": {"window": 0}},
+        {"ssh": {"allowed_users": "bob"}},
+        {"packet": {"ssh_ports": "0"}},
+        {"flog_keep_mb": 2000},
     ],
 )
-def test_invalid_values_are_errors(tmp_path: Path, data: dict[str, object]) -> None:
-    path = write(tmp_path / "ssh.json", data)
-    with pytest.raises(ConfigError, match="ssh.json"):
-        load_config(path, SshMonitorConfig.from_json, SshMonitorConfig(), [])
-
-
-@pytest.mark.parametrize("text", ["{not json", "[1, 2]"])
-def test_malformed_file_is_an_error(tmp_path: Path, text: str) -> None:
-    path = tmp_path / "config.json"
-    path.write_text(text)
+def test_bad_values_are_errors(tmp_path: Path, data: object) -> None:
     with pytest.raises(ConfigError):
-        load_config(path, GeneralConfig.from_json, GeneralConfig(), [])
+        load(tmp_path, data)
+
+
+@pytest.mark.parametrize("user", ["no_such_user_here", "root"])
+def test_the_frontend_never_runs_as_root(
+    monkeypatch: pytest.MonkeyPatch, user: str
+) -> None:
+    monkeypatch.setattr("os.geteuid", lambda: 0)
+    with pytest.raises(ConfigError):
+        main.service_account(Config(user=user))

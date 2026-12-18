@@ -1,24 +1,141 @@
 {% extends "base.html" %}
+{% macro error(name) %}{% if f.errors[name] %}<span class="error" id="{{ name }}-error">{{ f.errors[name] }}</span>{% endif %}{% endmacro %}
+{% macro invalid(name) %}{% if f.errors[name] %} aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}{% endmacro %}
 {% block content %}
-    {#- A plain GET form: without JavaScript, "Apply" reloads the page with the window. #}
-    <form id="window" class="card window" method="get" action="">
-      <fieldset class="units">
-        <legend>Time range</legend>
-        {%- for u, label, max in units %}
-        <label><input type="radio" name="unit" value="{{ u }}" data-max="{{ max }}"{% if u == window.unit %} checked{% endif %}> {{ label }}</label>
-        {%- endfor %}
-      </fieldset>
-      <div class="window-count">
-        {#- The number field carries the value, so typing one works without JavaScript too. #}
-        <input type="range" id="window-slider" min="1" max="{{ window.max }}" value="{{ window.count }}" aria-label="Time range length">
-        <label class="window-number">Last
-          <input type="number" id="window-count" name="count" min="1" max="{{ window.max }}" value="{{ window.count }}" required inputmode="numeric">
-          <span id="window-unit">{{ window.unit }}{{ "s" if window.count > 1 }}</span>
-        </label>
+<nav class="views" aria-label="Logs, active or alerts">
+  <ul>
+    {% for id in views %}
+    <li><a href="{{ root }}{{ current }}/{{ id }}?{{ f.tab(id) }}"{% if id == view %} aria-current="page"{% endif %}>{{ id | capitalize }}</a></li>
+    {% endfor %}
+  </ul>
+</nav>
+
+{# A plain GET form: it works without JavaScript, and the filters live in the URL. #}
+<form class="card filters" method="get" action="{{ root }}{{ current }}/{{ view }}" aria-label="Filters" novalidate>
+  {% if f.errors %}
+  <p class="error" role="alert">Nothing was searched: {{ f.errors | length }} filter{{ "s" if f.errors | length > 1 }} to correct.</p>
+  {% endif %}
+  <fieldset{% if disabled %} disabled{% endif %}>
+    <legend>Filters</legend>
+    <label>{{ "Started" if view == "active" else "Period" }}
+      <select name="period">
+        {% if view == "active" %}
+        <option value="">Any time</option>
+        {% endif %}
+        {% for id, name in periods %}
+        <option value="{{ id }}"{% if id == f.values.period %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>From (replaces the period)
+      <input type="datetime-local" name="from" value="{{ f.values.from }}"{{ invalid("from") }}>
+      {{ error("from") }}
+    </label>
+    <label>To (replaces the period)
+      <input type="datetime-local" name="to" value="{{ f.values.to }}"{{ invalid("to") }}>
+      {{ error("to") }}
+    </label>
+    {% if metrics %}
+    <label>Section
+      <select name="metric">
+        <option value="">All</option>
+        {% for m in metrics %}
+        <option value="{{ m.id }}"{% if m.id == f.values.metric %} selected{% endif %}>{{ m.title }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    {% if has_user %}
+    <label>User
+      <input type="text" name="user" value="{{ f.values.user }}" autocomplete="off" spellcheck="false">
+    </label>
+    {% endif %}
+    {% if has_ip %}
+    <label>IP address
+      <input type="text" name="ip" value="{{ f.values.ip }}" autocomplete="off" spellcheck="false"{{ invalid("ip") }}>
+      {{ error("ip") }}
+    </label>
+    {% endif %}
+    {% if view == "logs" %}
+    <label>Activity
+      <select name="activity">
+        <option value="">All</option>
+        {% for name, id in activities %}
+        <option value="{{ id }}"{% if id == f.values.activity %} selected{% endif %}>{{ name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% elif view == "alerts" %}
+    <label>Alert
+      <select name="alert">
+        <option value="">All</option>
+        {% for a in kinds %}
+        <option value="{{ a.name }}"{% if a.name == f.values.alert %} selected{% endif %}>{{ a.name }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <label>Severity at least
+      <select name="severity">
+        <option value="">Any</option>
+        {% for n in range(1, 11) %}
+        <option value="{{ n }}"{% if n | string == f.values.severity %} selected{% endif %}>{{ n }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    {% endif %}
+    {% if f.values.event %}
+    <label>Event
+      <input type="text" name="event" value="{{ f.values.event }}" autocomplete="off" spellcheck="false">
+    </label>
+    {% endif %}
+    <div class="actions">
+      <button type="submit" class="primary">Apply</button>
+      {% if not disabled %}<a class="button" href="{{ root }}{{ current }}/{{ view }}">Clear filters</a>{% endif %}
+    </div>
+  </fieldset>
+  <p class="muted hint">User and IP address accept a start followed by *, such as 10.0.*</p>
+</form>
+
+{% if live %}
+{# Hidden until live.js runs: without it nothing refreshes. #}
+<p id="live" class="live" hidden>
+  <label>Refresh every
+    <select id="live-every">
+      {% for s in refresh_choices %}
+      <option value="{{ s }}"{% if s == refresh_seconds %} selected{% endif %}>{{ s }} second{{ "s" if s > 1 }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button type="button" id="live-toggle">Pause refresh</button>
+  <output id="live-status" class="muted"></output>
+</p>
+{% endif %}
+<div id="results"{% if live %} data-fragment="{{ fragment_url }}{{ "&at=index" if root == "./" }}"{% endif %}>
+{{ results | safe }}
+</div>
+
+{# Outside the refreshed part, and opened by popovertarget: no script, and Escape closes it. #}
+{% for a, how in details %}
+<dialog id="alert-{{ a.name }}" class="details" popover aria-labelledby="alert-{{ a.name }}-title">
+  <h2 id="alert-{{ a.name }}-title">{{ a.name }}</h2>
+  <dl>
+    <dt>Severity</dt>
+    <dd>
+      <strong>{{ a.severity }} out of 10</strong>
+      <div class="scale">
+        <p id="scale-{{ a.name }}">Severity scale:</p>
+        <ul aria-labelledby="scale-{{ a.name }}">
+          {% for low, high, text in scale %}
+          <li{% if low <= a.severity <= high %} class="here"{% endif %}>{{ low }}{% if high != low %} to {{ high }}{% endif %}: {{ text }}{% if low <= a.severity <= high %} (this alert){% endif %}</li>
+          {% endfor %}
+        </ul>
       </div>
-      <noscript><button type="submit">Apply</button></noscript>
-    </form>
-    <section id="panel" data-fragment="{{ root }}ui/{{ current }}/fragment" data-every="{{ every_ms }}">
-      {{ fragment }}
-    </section>
-{%- endblock %}
+    </dd>
+    <dt>What</dt><dd>{{ a.what }}</dd>
+    <dt>Why</dt><dd>{{ a.why }}</dd>
+    <dt>How</dt><dd>{{ how }}</dd>
+  </dl>
+  <button type="button" popovertarget="alert-{{ a.name }}" popovertargetaction="hide" autofocus>Close</button>
+</dialog>
+{% endfor %}
+{% endblock %}
