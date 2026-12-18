@@ -43,6 +43,11 @@ class Layout:
         return self.root / "state" / "status.json"
 
     @property
+    def imports(self) -> Path:
+        """The last import of logs asked from the webpage."""
+        return self.root / "state" / "import.json"
+
+    @property
     def lock(self) -> Path:
         return self.root / "state" / "backend.lock"
 

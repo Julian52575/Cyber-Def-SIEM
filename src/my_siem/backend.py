@@ -25,16 +25,14 @@ from my_siem.flogs.files import MB, SETTLE, FlogStore, list_flogs, read_raw
 from my_siem.flogs.migrate import Claims, migrate
 from my_siem.flogs.record import ALERT, POSITION, Record, at_of, fragment
 from my_siem.flogs.search import Query, Searcher
+from my_siem.importer import Importer
 from my_siem.metrics import METRICS
-from my_siem.sources.access_log import AccessParser, resolve_access_log
-from my_siem.sources.audit import AuditdWatch, AuditParser
-from my_siem.sources.auth import AuthParser, SshConnections
+from my_siem.parsers import Parsed, Parsers
+from my_siem.sources.access_log import resolve_access_log
+from my_siem.sources.audit import AuditdWatch
 from my_siem.sources.journal import AUTH, KERNEL, Journal
-from my_siem.sources.journal import Entry as JournalEntry
-from my_siem.sources.kern import parse_kernel
 from my_siem.sources.packets import Capture
-from my_siem.sources.syslog import Message, parse_line
-from my_siem.sources.tail import Line, LogFile
+from my_siem.sources.tail import LogFile
 from my_siem.state import State, write_json
 from my_siem.version import VERSION
 
@@ -51,6 +49,7 @@ RESTART_FRONTEND = 5.0
 # A frontend that misses this many checks in a row hangs. It also gets that long to start.
 CHECK_FRONTEND = 10.0
 MAX_MISSED = 3
+MAX_REQUESTS = 65536
 # Files written this long before the last save may hold what was read after it.
 SAVE_MARGIN = 10.0
 DAY = 86400.0
@@ -58,8 +57,6 @@ LOGIN_SEARCH = 30 * DAY
 
 _POSITION = re.compile(rb'"siem\.source\.position":"([^"]+)"')
 _EVENT = re.compile(rb'"event_name":"([^"]+)"')
-
-type Parsed = list[tuple[str, Entry]]
 
 
 @dataclass
@@ -117,10 +114,10 @@ class Backend:
         self._resumed = bool(self.state.sources)
         self._searcher = Searcher(layout.flogs)
         self.detector = Detector(config)
-        self._connections = SshConnections(self._find_login)
-        self._auth = AuthParser(config.user_activity.login_services, self._connections)
-        self._access = AccessParser()
-        self._audit = AuditParser()
+        self._parsers = Parsers(
+            config, clock, lambda *x: self._find_login(*x) if self._resumed else None
+        )
+        self._audit = self._parsers.audit
         self._feeds = self._make_feeds()
         self._capture = Capture(config.packet)
         self._auditd = AuditdWatch()
@@ -135,6 +132,17 @@ class Backend:
         # Only a siem that already read the logs can have what the prototype has.
         self._own = Claims(layout.flogs, migrated=False) if self._resumed else None
         self._migrated = Claims(layout.flogs, migrated=True)
+        self.importer = Importer(
+            layout,
+            config,
+            {f.name: (f.source, f.path) for f in self._feeds},
+            self.store,
+            self._find_login,
+            self._keep_imported,
+            self.state.counts,
+            clock,
+            gid,
+        )
         self._dirty = True
         self._caught_up = False
         self._error: str | None = None
@@ -159,26 +167,26 @@ class Backend:
     def _make_feeds(self) -> list[_Feed]:
         cfg, saved = self.config.sources, self.state.sources
         access = resolve_access_log(cfg.access_log)
+        parse = self._parsers.of
         feeds = [
-            # First: audit.log entries are compared to the sudo commands of auth.log.
             _Feed(
                 "auth_log",
                 _source(
                     cfg.auth_log, AUTH_LOG, AUTH, saved.get("auth_log"), self._clock
                 ),
-                self._parse_auth,
+                parse["auth_log"],
                 cfg.auth_log if cfg.auth_log != AUTO else str(AUTH_LOG),
             ),
             _Feed(
                 "access_log",
                 LogFile(access, saved.get("access_log"), self._clock),
-                lambda x: [(x.position, e) for e in self._access.parse(x.text)],
+                parse["access_log"],
                 str(access),
             ),
             _Feed(
                 "audit_log",
                 LogFile(Path(cfg.audit_log), saved.get("audit_log"), self._clock),
-                lambda x: self._audit.parse(x.text, x.position),
+                parse["audit_log"],
                 cfg.audit_log,
             ),
             _Feed(
@@ -186,31 +194,11 @@ class Backend:
                 _source(
                     cfg.kern_log, KERN_LOG, KERNEL, saved.get("kern_log"), self._clock
                 ),
-                self._parse_kern,
+                parse["kern_log"],
                 cfg.kern_log if cfg.kern_log != AUTO else str(KERN_LOG),
             ),
         ]
         return feeds
-
-    def _message(self, x: Line | JournalEntry) -> Message | None:
-        if isinstance(x, JournalEntry):
-            return x.message
-        return parse_line(x.text, self._clock())
-
-    def _parse_auth(self, x: Line | JournalEntry) -> Parsed:
-        message = self._message(x)
-        entries = self._auth.parse(message) if message else []
-        for _, r in entries:
-            if r["event_name"] == "siem.user.command":
-                a = r["attributes"]
-                self._audit.sudo_command(
-                    a["user.name"], a["process.command_line"], at_of(r)
-                )
-        return [(x.position, e) for e in entries]
-
-    def _parse_kern(self, x: Line | JournalEntry) -> Parsed:
-        message = self._message(x)
-        return [(x.position, e) for e in parse_kernel(message)] if message else []
 
     # --- resuming -------------------------------------------------------------
 
@@ -263,13 +251,11 @@ class Backend:
                     ):
                         records.append(r)
         for r in sorted(records, key=lambda r: str(r["timestamp"])):
-            self._connections.learn(r)
+            self._parsers.connections.learn(r)
             self.detector.feed(r)
 
     def _find_login(self, pid: int, user: str, at: float) -> Record | None:
         """The login a session entry belongs to, when it is older than what is in memory."""
-        if not self._resumed:
-            return None
         groups = (
             (fragment("event_name", "siem.ssh.login_success"),),
             (fragment("process.pid", pid) + b",", fragment("process.pid", pid) + b"}"),
@@ -286,6 +272,8 @@ class Backend:
         if not self._flush():
             return False
         more = False
+        if self._caught_up and self.importer.step():
+            more = self._dirty = True
         packets = self._capture.drain(BATCH)
         for record in packets:
             self._take(Entry("packet", record), None)
@@ -361,6 +349,9 @@ class Backend:
         if at_of(r) > until + 60:
             return False
         return self._migrated.claim(metric, r)
+
+    def _keep_imported(self, entry: Entry) -> None:
+        self._batch[entry.metric].append(entry.record)  # counted by the importer
 
     def _keep(self, entry: Entry) -> None:
         metric, r = entry
@@ -444,7 +435,7 @@ class Backend:
             "cpu_percent": round(self._cpu_percent, 2),
             "flog_bytes": {m: self.store.bytes[m] for m in METRICS},
             "auditd": self.auditd_running,
-            "access_log_scheme": self._access.has_scheme,
+            "access_log_scheme": self._parsers.access.has_scheme,
             "sources": {
                 name: {"status": status, "detail": detail}
                 for name, (status, detail) in sources.items()
@@ -489,17 +480,26 @@ class Frontend:
         self._check: threading.Thread | None = None
         self._check_at = 0.0
         self._missed = 0
+        self._received = b""
 
     def watch(self) -> None:
         now = time.monotonic()
         if self._process is not None and self._process.poll() is not None:
             logger.warning("the frontend stopped (exit %d)", self._process.returncode)
-            self._process = None
+            self._close()
             self._start_at = now + RESTART_FRONTEND
         if self._process is None:
             if now >= self._start_at:
                 # It stops when this pipe closes, however the backend ends.
-                self._process = subprocess.Popen(self._command, stdin=subprocess.PIPE)
+                # The other one brings what the webpage asks for.
+                self._process = subprocess.Popen(
+                    self._command,
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    bufsize=0,
+                )
+                assert self._process.stdout is not None
+                os.set_blocking(self._process.stdout.fileno(), False)
                 self._missed = 0
                 self._check_at = now + CHECK_FRONTEND
         elif self._missed >= MAX_MISSED:
@@ -514,6 +514,37 @@ class Frontend:
                 target=self._ask, args=(self._process,), daemon=True
             )
             self._check.start()
+
+    def _close(self) -> None:
+        if self._process is not None:
+            for pipe in (self._process.stdin, self._process.stdout):
+                if pipe is not None:
+                    pipe.close()
+        self._process = None
+        self._received = b""
+
+    def requests(self) -> list[dict[str, Any]]:
+        """What the webpage asked since the last call: one JSON object per line."""
+        if self._process is None or self._process.stdout is None:
+            return []
+        try:
+            self._received += os.read(self._process.stdout.fileno(), MAX_REQUESTS)
+        except BlockingIOError:
+            return []
+        *lines, self._received = self._received.split(b"\n")
+        if len(self._received) > MAX_REQUESTS:
+            self._received = b""
+        found = []
+        for line in lines:
+            try:
+                data = json.loads(line)
+            except ValueError:
+                data = None
+            if isinstance(data, dict):
+                found.append(data)
+            else:
+                logger.warning("the frontend sent something that is not a request")
+        return found
 
     def _ask(self, process: subprocess.Popen[bytes]) -> None:
         connection = HTTPConnection(LISTEN_ADDRESS, self._port, timeout=CHECK_FRONTEND)
@@ -535,6 +566,8 @@ class Frontend:
                 self._process.wait(5)
             except subprocess.TimeoutExpired:
                 self._process.kill()
+                self._process.wait()
+            self._close()
 
 
 def run(layout: Layout, config: Config, gid: int | None, stop: threading.Event) -> None:
@@ -544,6 +577,8 @@ def run(layout: Layout, config: Config, gid: int | None, stop: threading.Event) 
     try:
         while not stop.is_set():
             frontend.watch()
+            for request in frontend.requests():
+                backend.importer.ask(request)
             if not backend.step():
                 stop.wait(IDLE)
     finally:

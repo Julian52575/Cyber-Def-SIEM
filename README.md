@@ -50,13 +50,15 @@ flowchart LR
     state --> pages
     pages --> proxy --> user
     backend -. "starts, and restarts if it stops" .-> frontend
+    frontend -. "asks for an import of logs" .-> backend
 ```
 
 - The **backend** reads the host's logs, converts each line into an entry of a *metric*,
   raises the alerts, and writes both as *flogs* (formatted logs). It is the only writer.
 - The **frontend** serves the webpage. It runs as an unprivileged user that can read the
   flogs but not change them, so a flaw in the webpage cannot erase an entry.
-- They only share files, never memory.
+- They share files, never memory. The frontend can ask the backend for one thing, an
+  [import of logs](#importing-logs), through a pipe between the two.
 
 ### Processes
 
@@ -198,7 +200,8 @@ cannot run in a container, such as the bastion.
 ## The webpage
 
 Every section has a **Logs** and an **Alerts** page, with the same layout: filters, a chart
-and a table, newest first. Pages refresh every 5 seconds; **Pause refresh** stops that.
+and a table, newest first. Pages refresh every 5 seconds: **Refresh every** changes the delay,
+from 1 to 60 seconds, and the browser remembers it. **Pause refresh** stops it.
 
 | Section | Entries | From |
 | ------- | ------- | ---- |
@@ -208,7 +211,7 @@ and a table, newest first. Pages refresh every 5 seconds; **Pause refresh** stop
 | HTTP, HTTPS | Requests with their reply | `access.log` |
 | Processes | Processes started, killed, or killed for lack of memory | `audit.log`, `kern.log` |
 | Packet | Connections, plaintext HTTP, TLS handshakes | Packet capture |
-| Siem status | CPU usage, running time, flogs size, state of each source | The backend |
+| Siem status | CPU usage, running time, flogs size, state of each source, [import of logs](#importing-logs) | The backend |
 
 - **Same event** next to an entry opens the overview on every entry of the same event, such
   as an ssh connection and the user's login.
@@ -216,6 +219,23 @@ and a table, newest first. Pages refresh every 5 seconds; **Pause refresh** stop
   the thresholds in use.
 - A search that reads for too long stops, and says how far back it went. Narrow the time to
   see further.
+
+### Importing logs
+
+The siem reads the system logs on its own, at startup and as they grow. **Import logs**, on the
+*Siem status* page, reads them again over the last hours (up to 24) or days (up to 100). Use it:
+
+- after putting old rotated copies back next to the log, such as `auth.log.5.gz`;
+- after flogs were deleted to free space, while the system logs still exist;
+- after changing a setting, to raise its alerts on past entries: once `ssh.allowed_users` is
+  set, for example.
+
+**Estimate** reads everything and says how many entries are new, without writing. **Import**
+then adds them. Entries already there are skipped, so an import can be run again, and live
+entries are still recorded meanwhile. It reads `auth.log`, `access.log`, `audit.log` and
+`kern.log`, or journald, where `sources` points. Captured packets cannot be imported.
+
+Old copies that were put back are also read when the siem restarts, unless they were imported.
 
 ### Filters and JSON
 
@@ -244,7 +264,8 @@ Sections are `overview`, `user`, `ssh`, `http`, `https`, `processes` and `packet
 
 The answer holds `entries` (the records, plus their `metric`), `more` (whether there is
 another page) and `searched_back_to` (set when the search stopped early). A wrong filter gets
-`422`. `GET /healthz` answers `{"status": "ok"}`. Only `GET` and `HEAD` are allowed.
+`422`. `GET /healthz` answers `{"status": "ok"}`. Only `GET` and `HEAD` are allowed, but for
+`POST /import`, used by the status page.
 
 ## Alerts
 
@@ -382,7 +403,7 @@ What changed for users and scripts:
   now run on the host.
 - `/ssh`, `/ui/…` and `/admin/…` are replaced by `/api/<section>/<view>` and
   `/<section>/<view>`.
-- The admin tab's log import is gone: the logs are caught up on their own.
+- The admin tab is replaced by the *Siem status* page, with its [log import](#importing-logs).
 - As root, the `my_siem` user must exist.
 
 ## Development

@@ -184,7 +184,7 @@ def migrate(
         files[stem] = [offset, size]
 
 
-def _content(r: Record) -> tuple[Any, ...]:
+def content(r: Record) -> tuple[Any, ...]:
     """What tells one log line from another, however the record was made."""
     a, name = r["attributes"], r["event_name"]
     keys: tuple[str, ...]
@@ -225,7 +225,7 @@ class Claims:
                     key = (r["event_name"], r["attributes"].get("client.address"))
                     alerts[key].append(at_of(r))
                 else:
-                    entries[_content(r)] += 1
+                    entries[content(r)] += 1
         self._entries[(metric, hour)] = entries
         self._alerts[(metric, hour)] = alerts
 
@@ -245,8 +245,8 @@ class Claims:
                     return True
             return False
         self._load(metric, hour)
-        entries, content = self._entries[(metric, hour)], _content(r)
-        if entries[content] <= 0:
+        entries, key = self._entries[(metric, hour)], content(r)
+        if entries[key] <= 0:
             return False
-        entries[content] -= 1
+        entries[key] -= 1
         return True

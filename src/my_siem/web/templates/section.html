@@ -96,11 +96,18 @@
 {% if live %}
 {# Hidden until live.js runs: without it nothing refreshes. #}
 <p id="live" class="live" hidden>
+  <label>Refresh every
+    <select id="live-every">
+      {% for s in refresh_choices %}
+      <option value="{{ s }}"{% if s == refresh_seconds %} selected{% endif %}>{{ s }} second{{ "s" if s > 1 }}</option>
+      {% endfor %}
+    </select>
+  </label>
   <button type="button" id="live-toggle">Pause refresh</button>
   <span id="live-status" class="muted" role="status"></span>
 </p>
 {% endif %}
-<div id="results"{% if live %} data-fragment="{{ fragment_url }}{{ "&at=index" if root == "./" }}" data-every="{{ refresh_seconds }}"{% endif %}>
+<div id="results"{% if live %} data-fragment="{{ fragment_url }}{{ "&at=index" if root == "./" }}"{% endif %}>
 {{ results | safe }}
 </div>
 

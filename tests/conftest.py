@@ -93,6 +93,25 @@ class Siem:
         self.backend._lock.close()
         self.backend = None
 
+    def ask(self, **request: Any) -> dict[str, Any]:
+        """Ask for an import as the webpage does, and wait for its end."""
+        assert self.backend is not None
+        self._asked = getattr(self, "_asked", 0) + 1
+        self.backend.importer.ask({"id": f"{self._asked:016x}", **request})
+        self.turn()
+        return self.backend.importer.job
+
+    def estimate(
+        self, *sources: str, unit: str = "day", count: int = 10
+    ) -> dict[str, Any]:
+        return self.ask(
+            action="estimate", sources=list(sources), unit=unit, count=count
+        )
+
+    def import_all(self, *sources: str) -> dict[str, Any]:
+        job = self.estimate(*(sources or ("auth_log", "access_log")))
+        return self.ask(action="import", estimate=job["id"])
+
     def restart(self) -> None:
         self.stop()
         self.start()

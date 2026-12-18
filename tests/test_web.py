@@ -252,3 +252,87 @@ def test_contrast(theme: str, front: str, back: str, least: float) -> None:
     t = tokens(theme)
     low, high = sorted((luminance(t[front]), luminance(t[back])))
     assert (high + 0.05) / (low + 0.05) >= least
+
+
+# --- refresh and imports ---------------------------------------------------------
+
+
+def test_the_refresh_delay_can_be_chosen(siem: Siem) -> None:
+    html = client(siem).get("/ssh/logs").text
+    select = html.split('id="live-every"')[1].split("</select>")[0]
+    assert re.findall(r'value="(\d+)"', select) == [
+        "1",
+        "2",
+        "5",
+        "10",
+        "15",
+        "30",
+        "60",
+    ]
+    assert re.findall(r'value="(\d+)" selected', select) == ["5"]
+
+
+def importing(siem: Siem) -> tuple[TestClient, str]:
+    """A page whose requests reach the backend."""
+    client(siem)
+    assert siem.backend is not None
+    ask = siem.backend.importer.ask
+    c = TestClient(create_app(siem.layout, ["testserver"], siem.clock, ask))
+    token = re.findall(r'data-token="([^"]+)"', c.get("/status").text)[0]
+    return c, token
+
+
+@pytest.mark.parametrize("by_get", [False, True])
+def test_logs_are_estimated_then_imported(siem: Siem, by_get: bool) -> None:
+    siem.append("auth.log", syslog(NOW, "sshd[1]", LOGIN))
+    c, token = importing(siem)
+    (siem.var / "auth.log.1").write_text(syslog(NOW - 60, "sshd[2]", LOGIN))
+
+    def ask(**data: object) -> str:
+        if by_get:
+            r = c.get("/import/ask", params={"token": token, **data})  # type: ignore[arg-type]
+        else:
+            r = c.post("/import", json={"token": token, **data})
+        assert r.status_code == 200, r.text
+        assert "waiting" in c.get("/import/job").text
+        # One at a time.
+        again = c.post("/import", json={"token": token, **data})
+        assert again.status_code == 409
+        siem.turn()
+        return str(r.json()["id"])
+
+    first = ask(sources=["auth_log"], unit="day", count=1)
+    html = c.get("/import/job").text
+    assert f'data-job="{first}" data-state="estimated"' in html
+    assert "Import 1 new entry" in html
+    ask(estimate=first)
+    assert 'data-state="done"' in c.get("/status").text
+    assert len(rows(c.get("/ssh/logs").text)) == 2
+
+
+def test_an_import_needs_the_token_of_the_page(siem: Siem) -> None:
+    c, token = importing(siem)
+    good = {"sources": ["auth_log"], "unit": "day", "count": 1}
+    assert c.post("/import", json=good).status_code == 403
+    assert c.post("/import", json={**good, "token": "é"}).status_code == 403
+    assert c.get("/import/ask", params=good).status_code == 403  # type: ignore[arg-type]
+    for wrong in ({"count": 0}, {"count": "1"}, {"sources": ["x"]}, {"unit": "year"}):
+        r = c.post("/import", json={**good, **wrong, "token": token})
+        assert r.status_code == 422 and r.json()["detail"], wrong
+    r = c.post("/import", json={"token": token, "estimate": "0" * 16})
+    assert r.status_code == 409
+    assert c.put("/import", json=good).status_code == 405
+    siem.clock.now += 120  # the backend went silent
+    assert c.post("/import", json={**good, "token": token}).status_code == 503
+
+
+def test_a_page_without_backend_offers_no_import(siem: Siem) -> None:
+    html = client(siem).get("/status").text
+    assert "Not available" in html and 'id="import-form"' not in html
+
+
+def test_the_logo_is_the_icon(siem: Siem) -> None:
+    c = client(siem)
+    [url] = re.findall(r'rel="icon".*? href="([^"]+)"', c.get("/status").text)
+    r = c.get(url.removeprefix("."))
+    assert (r.status_code, r.headers["content-type"]) == (200, "image/png")

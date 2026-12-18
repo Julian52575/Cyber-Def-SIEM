@@ -29,6 +29,8 @@ only sets a counter. Nothing else is shared, so there are no locks.
 | `backend.py` | `Backend` (the loop), `Frontend` (starts it and watches it), `run` |
 | `frontend.py` | Binds the port, loads everything (`warm_up`), then gives up root |
 | `log.py` | The `[INFO]`, `[WARN]` and `[ERROR]` lines on stderr. Use `logging`, never `print` |
+| `parsers.py` | `Parsers`: the parser of each system log, and what they remember between lines |
+| `importer.py` | `Importer`: reads the logs again when the status page asks for it |
 | `state.py` | What the backend remembers across restarts |
 | `clock.py` | Paris hours and days, DST included |
 
@@ -73,6 +75,22 @@ Pages work without JavaScript, except for the refresh.
 A followed file that shrinks or disappears is given 10 seconds (`GRACE`) for its rotated copy
 to show up, then raises `system_log_tampered`.
 
+## Imports
+
+The status page cannot write, so it asks. `POST /import` writes one JSON line on the pipe that
+was the frontend's stdout; `Importer.ask` checks it again, as the frontend is not trusted. The
+answer comes through `state/import.json`, which the page polls.
+
+- An import is a generator, run one batch per turn of the backend's loop: it never delays live
+  entries, and there is still a single writer.
+- It has its own parsers and detectors, so it does not disturb the live ones.
+- It stops where the live reading is: what comes after is not its to read.
+- An entry is known by its position. When its file is not among those read (migrated, or
+  edited since), it is known by its content. A rate alert is known when the same one exists
+  within its window, as counting may have started at another line.
+- The days it adds to are counted again from the flogs, as their counts may have outlived them.
+- The page's token stops other sites from starting an import.
+
 ## Search
 
 Files are chosen by hour, newest first, and lines are filtered as bytes before any JSON is
@@ -85,7 +103,7 @@ immutable, so a page that refreshes only reads what was added to the current one
 - Logged text comes from attackers. Parsers are anchored on the program that wrote the line
   and read addresses from its end, so a user named `x from 8.8.8.8 port 1` cannot forge one.
 - Templates are autoescaped, and the Content-Security-Policy allows no inline script.
-- The page answers only to `allowed_hosts`, only to `GET` and `HEAD`, only on `127.0.0.1`.
+- The page answers only to `allowed_hosts`, only to `GET` and `HEAD` (and `POST /import`), only on `127.0.0.1`.
 - Every table keyed by an address or a connection has a maximum size.
 
 ## Adding to it

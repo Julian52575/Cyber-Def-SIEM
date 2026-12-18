@@ -10,7 +10,7 @@ import hashlib
 import os
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any, NamedTuple
 
@@ -22,6 +22,7 @@ GRACE = 10.0
 # longer, rotation may simply have deleted it.
 RECENT = 86400.0
 _FIRST_LINE = 4096
+BATCH = 2000
 # logrotate's default (auth.log.1, auth.log.2.gz), then its dateext (auth.log-20261218).
 _ROTATED = re.compile(r"^(?:\.(\d{1,4})|[.-](\d{8,10}))(?:\.gz)?$")
 
@@ -287,7 +288,65 @@ class LogFile:
             return "failed", self.error
         return "running", str(self.path)
 
+    def history(self, since: float, until: float) -> "FileHistory":
+        return FileHistory(self.path, self._offsets, since)
+
     def close(self) -> None:
         for reader in (self._current, self._drained):
             if reader is not None:
                 reader.close()
+
+
+class FileHistory:
+    """What a followed file and its rotated copies hold, up to where it is followed."""
+
+    def __init__(self, path: Path, followed: dict[str, int], since: float) -> None:
+        self._path = path
+        self._followed = followed
+        self._ends: dict[str, int | None] = {}
+        copies = rotated(path)
+        for p in copies:
+            gen = generation(p)
+            # One last written before the period cannot hold any of it.
+            if gen is not None and p.stat().st_mtime >= since:
+                # One put back by hand was never followed: all of it.
+                self._ends[gen] = followed.get(gen)
+        current = generation(path)
+        if current is not None and current in followed:
+            self._ends[current] = followed[current]
+        if not copies and current is None:
+            path.open("rb").close()  # says why, if it cannot be read
+        self._read: dict[str, int] = {}
+
+    @property
+    def generations(self) -> set[str]:
+        return set(self._ends)
+
+    def batches(self) -> Iterator[list[Line]]:
+        """Oldest first, ending with an empty one."""
+        for gen, end in self._ends.items():
+            # By generation: a rotation may rename the copies meanwhile.
+            paths = [*rotated(self._path), self._path]
+            path = next((p for p in paths if generation(p) == gen), None)
+            if path is None:
+                continue
+            reader = _Reader(_open(path), gen, 0, rotated=path != self._path)
+            try:
+                while end is None or reader.offset < end:
+                    lines = reader.read(BATCH)
+                    if end is not None:
+                        lines = [
+                            x for x in lines if int(x.position.rpartition(":")[2]) < end
+                        ]
+                    if not lines:
+                        break
+                    yield lines
+                self._read[gen] = reader.offset
+            finally:
+                reader.close()
+        yield []
+
+    def done(self) -> None:
+        """Restored copies are now known: a restart must not read them again."""
+        for gen, offset in self._read.items():
+            self._followed.setdefault(gen, offset)

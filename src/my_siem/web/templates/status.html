@@ -1,5 +1,8 @@
 {% extends "base.html" %}
 {% from "notices.html" import show %}
+{% block scripts %}
+  <script src="{{ root }}static/import.js?v={{ asset_version }}" defer></script>
+{% endblock %}
 {% block content %}
 {{ show(notices, root) }}
 <p class="muted">As of {{ updated }}. Reload the page to update.</p>
@@ -34,5 +37,38 @@
       </tbody>
     </table>
   </div>
+</section>
+<section class="card" aria-labelledby="import-title">
+  <h2 id="import-title">Import logs</h2>
+  <p class="muted">Reads the system logs again, rotated copies included, and adds the entries and alerts the siem does not have. The siem already catches up on its own: use it after putting old logs back in place, or to raise the alerts of a new setting on past entries. What is already there is never added twice.</p>
+  {% if can_import %}
+  <noscript><p class="error">The import needs JavaScript.</p></noscript>
+  <form id="import-form" class="import" data-url="{{ root }}import" data-token="{{ token }}" hidden>
+    <fieldset>
+      <legend>Logs to read</legend>
+      {% for id, name, source in importable %}
+      <label class="check"><input type="checkbox" name="sources" value="{{ id }}" checked> {{ name }} <span class="muted">{{ source.detail }}</span></label>
+      {% endfor %}
+    </fieldset>
+    <fieldset class="span">
+      <legend>Period</legend>
+      <label>Over the last
+        <input type="number" name="count" min="1" max="{{ units[-1][1] }}" value="1" required>
+      </label>
+      <label>Unit
+        <select name="unit">
+          {% for unit, most in units %}
+          <option value="{{ unit }}" data-max="{{ most }}"{% if loop.last %} selected{% endif %}>{{ unit }}s (up to {{ most }})</option>
+          {% endfor %}
+        </select>
+      </label>
+      <div class="actions"><button type="submit" class="primary">Estimate</button></div>
+    </fieldset>
+    <p id="import-status" role="status"></p>
+  </form>
+  <div id="import-job">{{ import_job | safe }}</div>
+  {% else %}
+  <p>Not available: this webpage runs without its backend.</p>
+  {% endif %}
 </section>
 {% endblock %}

@@ -1,8 +1,9 @@
-"""The webpage's routes. Read-only: it answers GET and HEAD, and opens no file to write."""
+"""The webpage's routes. It opens no file to write: an import is asked from the backend."""
 
 import json
 import mimetypes
 import re
+import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
@@ -22,6 +23,8 @@ from my_siem.config import Config, Layout, from_json
 from my_siem.flogs.files import MB
 from my_siem.flogs.rollup import Rollup
 from my_siem.flogs.search import PAGE, Found, Searcher
+from my_siem.flogs.window import Window
+from my_siem.importer import ACTIVE, SOURCES, UNITS, ImportRefused, check_request
 from my_siem.metrics import METRICS
 from my_siem.state import State
 from my_siem.version import VERSION
@@ -33,6 +36,7 @@ from my_siem.web.rows import columns, row
 HERE = Path(__file__).parent
 VIEWS = ("logs", "alerts")
 REFRESH_SECONDS = 5
+REFRESH_CHOICES = (1, 2, 5, 10, 15, 30, 60)
 # The backend reports every 5 seconds; silent for longer, it is stopped or stuck.
 STALE = 60.0
 THEME_COOKIE = "my_siem_theme"
@@ -80,6 +84,7 @@ def _templates(assets: dict[str, tuple[bytes, str]]) -> Environment:
         asset_version=digest[:12],
         sections=[(OVERVIEW, "Overview"), *((m.id, m.title) for m in METRICS.values())],
         refresh_seconds=REFRESH_SECONDS,
+        refresh_choices=REFRESH_CHOICES,
     )
     for name in pages:
         env.get_template(name)
@@ -113,7 +118,18 @@ class Notice:
 
 
 class Pages:
-    def __init__(self, layout: Layout, clock: Callable[[], float] = time.time) -> None:
+    def __init__(
+        self,
+        layout: Layout,
+        clock: Callable[[], float] = time.time,
+        ask: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
+        self._ask = ask
+        # Only the pages hold it, so another site cannot ask for an import.
+        self._token = secrets.token_urlsafe(16)
+        self._import: _JsonFile[dict[str, Any]] = _JsonFile(
+            layout.imports, lambda p: dict(json.loads(p.read_text("utf-8"))), {}
+        )
         self.assets = _assets()
         self._env = _templates(self.assets)
         self._clock = clock
@@ -304,6 +320,54 @@ class Pages:
         theme = theme if theme in THEMES else THEMES[0]
         return {"root": root, "theme": theme, "current": current}
 
+    # --- imports --------------------------------------------------------------
+
+    def import_job(self) -> str:
+        job = self._import.get()
+        reports = [
+            {
+                **r,
+                "name": SOURCE_NAMES[r["source"]],
+                "read": fmt_number(r["read"]),
+                "new": fmt_number(r["new"]),
+                "size": fmt_bytes(r["bytes"]),
+            }
+            for r in job.get("reports", [])
+        ]
+        return self._env.get_template("import.html").render(
+            job=job,
+            active=job.get("state") in ACTIVE,
+            reports=reports,
+            new=sum(r["new"] for r in job.get("reports", [])),
+            span=f"{fmt_at(job['since'])} to {fmt_at(job['until'])}" if job else "",
+            packed=fmt_bytes(job.get("packed", 0)),
+        )
+
+    def ask_import(self, data: dict[str, Any]) -> str:
+        """The id of the job to wait for."""
+        token = data.get("token")
+        if not isinstance(token, str) or not secrets.compare_digest(
+            token.encode(), self._token.encode()
+        ):
+            raise HTTPException(403, "The siem restarted: reload the page.")
+        if self._ask is None or not self._alive(self._status.get()):
+            raise HTTPException(503, "The siem's backend is not running.")
+        job = self._import.get()
+        if job.get("state") in ACTIVE:
+            raise HTTPException(409, "Another one is running.")
+        request: dict[str, Any] = {"id": secrets.token_hex(8)}
+        if data.get("estimate") is not None:
+            if job.get("state") != "estimated" or job["id"] != data["estimate"]:
+                raise HTTPException(409, "Estimate it again first.")
+            request |= {"action": "import", "estimate": job["id"]}
+        else:
+            try:
+                request |= {"action": "estimate", **check_request(data)}
+            except ImportRefused as e:
+                raise HTTPException(422, str(e)) from e
+        self._ask(request)
+        return str(request["id"])
+
     # --- the siem's own status ------------------------------------------------
 
     def status(self, root: str, theme: str | None) -> str:
@@ -348,6 +412,14 @@ class Pages:
                 for m in METRICS.values()
             ],
             cap=fmt_bytes(cap),
+            can_import=self._ask is not None,
+            token=self._token,
+            importable=[
+                (name, SOURCE_NAMES[name], status.get("sources", {}).get(name, {}))
+                for name in SOURCES
+            ],
+            units=[(u, Window(u, 1).max) for u in UNITS],
+            import_job=self.import_job(),
             sources=[
                 (SOURCE_NAMES.get(name, name), s["status"], s["detail"])
                 for name, s in status.get("sources", {}).items()
@@ -359,8 +431,10 @@ def create_app(
     layout: Layout,
     allowed_hosts: Sequence[str],
     clock: Callable[[], float] = time.time,
+    ask: Callable[[dict[str, Any]], None] | None = None,
 ) -> FastAPI:
-    pages = Pages(layout, clock)
+    """`ask` sends a request to the backend; without it, nothing can be imported."""
+    pages = Pages(layout, clock, ask)
     # No docs page: it loads its scripts from another site.
     app = FastAPI(title="my_siem", docs_url=None, redoc_url=None, openapi_url=None)
     # Against DNS rebinding: a page whose name resolves to this host would otherwise
@@ -372,7 +446,8 @@ def create_app(
     async def read_only(
         request: Request, call_next: Callable[[Request], Awaitable[Response]]
     ) -> Response:
-        if request.method not in {"GET", "HEAD"}:
+        importing = request.method == "POST" and request.url.path == "/import"
+        if request.method not in {"GET", "HEAD"} and not importing:
             headers = {"Allow": "GET, HEAD"}
             return JSONResponse({"detail": "read-only"}, 405, headers)
         return await call_next(request)
@@ -394,6 +469,28 @@ def create_app(
     @app.get("/status")
     def status(request: Request) -> HTMLResponse:
         return html(pages.status("./", request.cookies.get(THEME_COOKIE)))
+
+    @app.get("/import/job")
+    def import_job() -> HTMLResponse:
+        return html(pages.import_job())
+
+    @app.post("/import")
+    def ask_import(data: dict[str, Any]) -> dict[str, str]:
+        return {"id": pages.ask_import(data)}
+
+    # HACK(web): a GET that starts an import, for a proxy that forwards GET only.
+    # Ends when the proxy forwards POST; then drop this route and its use in import.js.
+    @app.get("/import/ask")
+    def ask_import_by_get(request: Request) -> JSONResponse:
+        q = request.query_params
+        count = q.get("count", "")
+        data = {
+            **q,
+            "sources": q.getlist("sources"),
+            "count": int(count) if count.isdecimal() and len(count) < 5 else None,
+        }
+        headers = {"Cache-Control": "no-store"}
+        return JSONResponse({"id": pages.ask_import(data)}, headers=headers)
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:

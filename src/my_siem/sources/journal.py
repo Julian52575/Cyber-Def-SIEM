@@ -6,7 +6,7 @@ import queue
 import subprocess
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from typing import Any, NamedTuple
 
 from my_siem.sources.syslog import Message
@@ -15,6 +15,9 @@ from my_siem.sources.syslog import Message
 AUTH = ("SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10")
 KERNEL = ("_TRANSPORT=kernel",)
 RETRY = 30.0
+BATCH = 2000
+# Entries this recent may not have been followed yet: they are not read again.
+SETTLE = 60.0
 
 
 class Entry(NamedTuple):
@@ -107,7 +110,50 @@ class Journal:
     def status(self) -> tuple[str, str]:
         return ("running", "journald") if self.error is None else ("failed", self.error)
 
+    def history(self, since: float, until: float) -> "JournalHistory":
+        return JournalHistory(self._matches, since, until - SETTLE)
+
     def close(self) -> None:
         if self._process is not None:
             self._process.terminate()
             self._process.wait()
+
+
+class JournalHistory:
+    generations = frozenset({"journal"})
+
+    def __init__(self, matches: Sequence[str], since: float, until: float) -> None:
+        self._command = [
+            "journalctl",
+            "--output=json",
+            f"--since=@{int(since)}",
+            f"--until=@{int(until)}",
+            *matches,
+        ]
+
+    def batches(self) -> Iterator[list[Entry]]:
+        """Oldest first, ending with an empty one."""
+        with subprocess.Popen(
+            self._command,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            errors="replace",
+        ) as process:
+            assert process.stdout is not None
+            entries = []
+            for line in process.stdout:
+                entry = parse_entry(line)
+                if entry is not None:
+                    entries.append(entry)
+                if len(entries) == BATCH:
+                    yield entries
+                    entries = []
+        yield entries
+        yield []
+        if process.returncode:
+            raise OSError(f"journalctl stopped (exit {process.returncode})")
+
+    def done(self) -> None:
+        pass

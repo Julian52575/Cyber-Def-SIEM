@@ -55,8 +55,11 @@ before setting the maximum.
    links to them.
 2. `ssh_forbidden_login` is off until `ssh.allowed_users` or `ssh.allowed_groups` is set:
    with both empty, every login would raise an alert of severity 10.
-3. Removed, as the ADR does not mention them or replaces them: the `dummy` command, the admin
-   tab and its import, the flow diagram, the per-command flags and `--stdout`.
+3. Removed, as the ADR does not mention them or replaces them: the `dummy` command, the
+   flow diagram, the per-command flags and `--stdout`. The admin tab's log import is back, on
+   the status page.
+4. The frontend still cannot write any file, but can ask the backend for an import of logs. This
+   is the only thing it can ask, and it goes beyond the ADR's "read-only frontend".
 
 ## Not verified
 

@@ -4,7 +4,7 @@ They outlive the flogs they count, which are deleted to free space.
 """
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -26,6 +26,16 @@ class Rollup:
             start = tier.start(at)
             if start >= tier.oldest(now):
                 self._tiers[tier.name].setdefault(start, Counter()).update(keys)
+
+    def at_least(
+        self, counts: Mapping[tuple[str, int], Mapping[str, int]], now: float
+    ) -> None:
+        """Raise the buckets, given as (tier, start), that hold less than `counts`."""
+        for (tier, start), found in counts.items():
+            if start >= TIERS[tier].oldest(now):
+                saved = self._tiers[tier].setdefault(start, Counter())
+                saved |= Counter(found)
+                self._tiers[tier][start] = saved
 
     def buckets(self, tier: Tier, since: float, now: float) -> list[Bucket]:
         """Every bucket of `tier` from the one holding `since` to now, empty ones too."""

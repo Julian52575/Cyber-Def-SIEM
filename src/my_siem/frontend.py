@@ -1,12 +1,15 @@
 """The frontend process: serves the webpage, and can only read what the backend writes."""
 
 import importlib
+import json
 import os
 import pwd
 import socket
 import tempfile
 import threading
+from collections.abc import Callable
 from http.client import HTTPConnection
+from typing import Any
 
 import uvicorn
 from fastapi import FastAPI
@@ -27,6 +30,10 @@ WARM_UP = (
     "/api/ssh/logs",
     "/api/ssh/logs?ip=bad",
     "/status",
+    # Refused without its token, once all an import needs is loaded.
+    "POST /import",
+    "/import/ask?sources=auth_log&count=1&token=none",
+    "/import/job",
     "/healthz",
     "/static/style.css",
     "/none",
@@ -70,12 +77,14 @@ def warm_up(app: FastAPI, host: str) -> None:
 
 def _visit(server: uvicorn.Server, address: str, host: str) -> None:
     try:
-        for path in WARM_UP:
+        for request in WARM_UP:
+            method, _, path = request.rpartition(" ")
             connection = HTTPConnection(host, timeout=30)
             connection.sock = socket.socket(socket.AF_UNIX)
             connection.sock.settimeout(30)
             connection.sock.connect(address)
-            connection.request("GET", path)
+            headers = {"Content-Type": "application/json"}
+            connection.request(method or "GET", path, "{}" if method else None, headers)
             connection.getresponse().read()
             connection.close()
     finally:
@@ -88,11 +97,26 @@ def drop_root(account: pwd.struct_passwd) -> None:
     os.setuid(account.pw_uid)
 
 
+def _pipe() -> Callable[[dict[str, Any]], None]:
+    """Sends requests to the backend, the only thing the webpage can ask it.
+
+    On what was stdout, which then leads to stderr: nothing printed can pass for one.
+    """
+    pipe = os.dup(1)
+    os.dup2(2, 1)
+
+    def ask(request: dict[str, Any]) -> None:
+        # Shorter than PIPE_BUF, so that requests of several threads never mix.
+        os.write(pipe, json.dumps(request).encode() + b"\n")
+
+    return ask
+
+
 def serve(
     layout: Layout, config: Config, account: pwd.struct_passwd | None, child: bool
 ) -> None:
     """Raises OSError when the port is taken, or the flogs cannot be read."""
-    app = create_app(layout, config.allowed_hosts)
+    app = create_app(layout, config.allowed_hosts, ask=_pipe() if child else None)
     sock = socket.create_server((LISTEN_ADDRESS, config.port))
     warm_up(app, config.allowed_hosts[0] if config.allowed_hosts else LISTEN_ADDRESS)
     server = _server(app)

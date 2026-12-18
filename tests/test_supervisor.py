@@ -93,3 +93,21 @@ def test_one_late_answer_is_forgiven(start: Callable[[str], Frontend]) -> None:
     frontend._missed = backend.MAX_MISSED - 1
     assert watch_until(frontend, lambda: frontend._missed == 0, 5)
     assert pid(frontend) == first
+
+
+def test_requests_come_one_per_line(start: Callable[[str], Frontend]) -> None:
+    frontend = start("""
+import os, time
+os.write(1, b'{"a":1}\\nnoise\\n[1]\\n{"b"')
+time.sleep(0.5)
+os.write(1, b':2}\\n')
+time.sleep(60)
+""")
+    got: list[object] = []
+
+    def both() -> bool:
+        got.extend(frontend.requests())
+        return len(got) == 2
+
+    assert watch_until(frontend, both, 10)
+    assert got == [{"a": 1}, {"b": 2}]
