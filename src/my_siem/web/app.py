@@ -7,7 +7,7 @@ import secrets
 import threading
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path
 from typing import Any
@@ -21,6 +21,7 @@ from my_siem.alerts import ALERTS, SEVERITY_SCALE
 from my_siem.clock import local
 from my_siem.config import Config, Layout, from_json
 from my_siem.flogs.files import MB
+from my_siem.flogs.record import Record, at_of, dumps
 from my_siem.flogs.rollup import Rollup
 from my_siem.flogs.search import PAGE, Found, Searcher
 from my_siem.flogs.window import Window
@@ -29,16 +30,17 @@ from my_siem.metrics import METRICS
 from my_siem.state import State
 from my_siem.version import VERSION
 from my_siem.web.charts import Series, line_chart
-from my_siem.web.filters import OVERVIEW, PERIODS, Filters, local_input
+from my_siem.web.filters import OVERVIEW, PERIODS, VIEWS, Filters, local_input
 from my_siem.web.format import fmt_at, fmt_bytes, fmt_duration, fmt_number
-from my_siem.web.rows import columns, row
+from my_siem.web.rows import DURATION, active_columns, active_row, columns, row
 
 HERE = Path(__file__).parent
-VIEWS = ("logs", "alerts")
 REFRESH_SECONDS = 5
 REFRESH_CHOICES = (1, 2, 5, 10, 15, 30, 60)
 # The backend reports every 5 seconds; silent for longer, it is stopped or stuck.
 STALE = 60.0
+# The list of what is active is made again more often than this.
+ACTIVE_STALE = 5.0
 THEME_COOKIE = "my_siem_theme"
 THEMES = ("dark", "light")
 SOURCE_NAMES = {
@@ -112,6 +114,25 @@ class _JsonFile[T]:
 
 
 @dataclass(frozen=True)
+class ActiveList:
+    """What is open or running, when the backend last looked (0: never)."""
+
+    at: float = 0.0
+    metrics: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    @classmethod
+    def read(cls, path: Path) -> "ActiveList":
+        return cls(path.stat().st_mtime, dict(json.loads(path.read_text("utf-8"))))
+
+
+@dataclass
+class FoundActive:
+    rows: list[tuple[str, Record]]
+    total: int
+    at: float
+
+
+@dataclass(frozen=True)
 class Notice:
     text: str
     link: tuple[str, str] | None = None  # text, path
@@ -140,6 +161,7 @@ class Pages:
         self._counts: _JsonFile[dict[str, Rollup]] = _JsonFile(
             layout.state, lambda p: State.load(p).counts, State().counts
         )
+        self._active = _JsonFile(layout.active, ActiveList.read, ActiveList())
         self._cpu = (time.monotonic(), time.process_time())
         self._cpu_percent = 0.0
 
@@ -151,13 +173,14 @@ class Pages:
     def _auditd(self) -> bool:
         return bool(self._status.get().get("auditd"))
 
-    def _disabled(self, section: str) -> bool:
-        return section == "processes" and not self._auditd()
+    def _disabled(self, f: Filters) -> bool:
+        # What runs right now is read from /proc, not from auditd.
+        return f.section == "processes" and not f.active and not self._auditd()
 
     def _available(self) -> list[str]:
         return [m for m in METRICS if m != "processes" or self._auditd()]
 
-    def _notices(self, section: str, alerts: bool) -> list[Notice]:
+    def _notices(self, section: str, view: str) -> list[Notice]:
         status = self._status.get()
         notices = []
         if not self._alive(status):
@@ -170,6 +193,8 @@ class Pages:
                     f"The siem is {status['activity']}: recent entries may be missing."
                 )
             )
+        if view == "active":
+            return notices + self._active_notices(section, status)
         if not self._auditd():
             text = {
                 "processes": "auditd is not enabled on this machine: processes are not "
@@ -189,7 +214,7 @@ class Pages:
                     "README)."
                 )
             )
-        if section == "https" and alerts:
+        if section == "https" and view == "alerts":
             notices.append(
                 Notice(
                     "Alerts on https requests are raised with the http ones, and alerts "
@@ -199,13 +224,78 @@ class Pages:
             )
         return notices
 
+    def _active_notices(self, section: str, status: dict[str, Any]) -> list[Notice]:
+        found, notices = self._active.get(), []
+        if not found.at:
+            notices.append(Notice("The siem's backend has not listed anything yet."))
+        elif (age := self._clock() - found.at) > ACTIVE_STALE:
+            notices.append(
+                Notice(f"This list is {fmt_duration(age)} old: it may have changed.")
+            )
+        sections = [m for m in METRICS if section in (OVERVIEW, m)]
+        for m in sections:
+            listed = found.metrics.get(m, {"total": 0, "entries": []})
+            if listed["total"] > len(listed["entries"]):
+                notices.append(
+                    Notice(
+                        f"{METRICS[m].title}: only the newest "
+                        f"{fmt_number(len(listed['entries']))} of "
+                        f"{fmt_number(listed['total'])} are listed and searched."
+                    )
+                )
+        if "packet" in sections:
+            capture = status.get("sources", {}).get("packets", {}).get("status")
+            if capture != "running":
+                notices.append(
+                    Notice("Packets are not captured: open connections are not listed.")
+                )
+        return notices
+
     # --- a section ------------------------------------------------------------
 
     def search(self, f: Filters) -> Found:
-        if f.errors or self._disabled(f.section):
+        if f.errors or self._disabled(f):
             return Found()
         return self._searcher.search(
             f.metrics(self._available()), f.query(), skip=(f.page - 1) * PAGE
+        )
+
+    def search_active(self, f: Filters) -> FoundActive:
+        listed, query = self._active.get(), f.query() if not f.errors else None
+        if query is None:
+            return FoundActive([], 0, listed.at)
+        found = []
+        for m in f.metrics([m.id for m in METRICS.values() if m.has_active]):
+            for r in listed.metrics.get(m, {}).get("entries", []):
+                # The same match as in the flogs, whose lines are written this way.
+                line, start = dumps(r).encode(), at_of(r)
+                if query.since <= start < query.until and all(
+                    any(x in line for x in group) for group in query.groups
+                ):
+                    lasts = round(max(0.0, listed.at - start), 3)
+                    attributes = {**r["attributes"], DURATION: lasts}
+                    found.append((m, {**r, "attributes": attributes}))
+        found.sort(key=lambda x: str(x[1]["timestamp"]), reverse=True)
+        skip = (f.page - 1) * PAGE
+        return FoundActive(found[skip : skip + PAGE], len(found), listed.at)
+
+    def _active_fragment(self, f: Filters, root: str) -> str:
+        found = self.search_active(f)
+        first = (f.page - 1) * PAGE + 1
+        return self._env.get_template("results.html").render(
+            f=f,
+            root=root,
+            view=f.view,
+            notices=self._notices(f.section, f.view),
+            columns=active_columns(f.section),
+            rows=[active_row(f.section, m, r) for m, r in found.rows],
+            first=first,
+            last=first + len(found.rows) - 1,
+            total=fmt_number(found.total),
+            more=first + len(found.rows) <= found.total,
+            updated=fmt_at(found.at) if found.at else "never",
+            event_url=self._event_url,
+            packets=f.section in (OVERVIEW, "packet"),
         )
 
     def _chart(self, f: Filters) -> dict[str, Any] | None:
@@ -240,7 +330,9 @@ class Pages:
 
     def fragment(self, f: Filters, root: str) -> str:
         """The part of the page that is refreshed."""
-        disabled = self._disabled(f.section)
+        if f.active:
+            return self._active_fragment(f, root)
+        disabled = self._disabled(f)
         found = self.search(f)
         first = (f.page - 1) * PAGE + 1
         older = None
@@ -249,8 +341,8 @@ class Pages:
         return self._env.get_template("results.html").render(
             f=f,
             root=root,
-            view=VIEWS[f.alerts],
-            notices=self._notices(f.section, f.alerts),
+            view=f.view,
+            notices=self._notices(f.section, f.view),
             disabled=disabled,
             chart=None if disabled else self._chart(f),
             columns=columns(f.section, f.alerts),
@@ -271,7 +363,7 @@ class Pages:
         at = float(found[1] or found[2]) if found else 0.0
         return Filters(
             OVERVIEW,
-            False,
+            "logs",
             {"event": event, "from": local_input(at), "page": "1"},
         ).url()
 
@@ -288,12 +380,15 @@ class Pages:
         config = self._config()
         return self._env.get_template("section.html").render(
             **self._layout(root, theme, f.section),
-            title=f"{titles[f.section]}: {VIEWS[f.alerts]}",
+            title=f"{titles[f.section]}: {f.view}",
             f=f,
-            view=VIEWS[f.alerts],
-            disabled=self._disabled(f.section),
+            view=f.view,
+            views=[v for v in VIEWS if _has_view(f.section, v)],
+            disabled=self._disabled(f),
             periods=[(k, label) for k, (label, _) in PERIODS.items()],
-            metrics=METRICS.values() if metric is None else None,
+            metrics=[m for m in METRICS.values() if m.has_active or not f.active]
+            if metric is None
+            else None,
             has_user=metric is None or metric.has_user,
             has_ip=metric is None or metric.has_ip,
             activities=activities,
@@ -301,8 +396,8 @@ class Pages:
             details=[(a, a.how(config)) for a in kinds] if f.alerts else [],
             scale=SEVERITY_SCALE,
             results=self.fragment(f, root),
-            live=f.page == 1 and not f.values["to"] and not self._disabled(f.section),
-            fragment_url=f"{root}{f.section}/{VIEWS[f.alerts]}/fragment?{f.url()}",
+            live=f.page == 1 and not f.values["to"] and not self._disabled(f),
+            fragment_url=f"{root}{f.section}/{f.view}/fragment?{f.url()}",
         )
 
     def _config(self) -> Config:
@@ -383,7 +478,7 @@ class Pages:
         return self._env.get_template("status.html").render(
             **self._layout(root, theme, "status"),
             title="Siem status",
-            notices=self._notices("status", False),
+            notices=self._notices("status", ""),
             updated=fmt_at(now),
             tiles=[
                 (
@@ -427,6 +522,14 @@ class Pages:
         )
 
 
+def _has_view(section: str, view: str) -> bool:
+    if section != OVERVIEW and section not in METRICS:
+        return False
+    if view == "active":
+        return section == OVERVIEW or METRICS[section].has_active
+    return view in VIEWS
+
+
 def create_app(
     layout: Layout,
     allowed_hosts: Sequence[str],
@@ -453,9 +556,9 @@ def create_app(
         return await call_next(request)
 
     def filters(request: Request, section: str, view: str) -> Filters:
-        if (section != OVERVIEW and section not in METRICS) or view not in VIEWS:
+        if not _has_view(section, view):
             raise HTTPException(404, "no such page")
-        return Filters.read(section, view == "alerts", request.query_params, clock())
+        return Filters.read(section, view, request.query_params, clock())
 
     def html(text: str) -> HTMLResponse:
         return HTMLResponse(text, headers=HEADERS)
@@ -513,11 +616,20 @@ def create_app(
         f = filters(request, section, view)
         if f.errors:
             return JSONResponse({"errors": f.errors}, 422)
+        headers = {"Cache-Control": "no-store"}
+        if f.active:
+            active = pages.search_active(f)
+            data = {
+                "entries": [{"metric": m, **r} for m, r in active.rows],
+                "more": f.page * PAGE < active.total,
+                "as_of": local(active.at).isoformat() if active.at else None,
+            }
+            return JSONResponse(data, headers=headers)
         found = pages.search(f)
         entries = [{"metric": m, **r} for m, r in found.rows]
         reached = found.reached and local(found.reached).isoformat()
         data = {"entries": entries, "more": found.more, "searched_back_to": reached}
-        return JSONResponse(data, headers={"Cache-Control": "no-store"})
+        return JSONResponse(data, headers=headers)
 
     @app.get("/{section}/{view}")
     def section(request: Request, section: str, view: str) -> HTMLResponse:

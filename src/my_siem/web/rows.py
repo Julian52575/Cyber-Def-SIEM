@@ -12,6 +12,9 @@ from my_siem.web.format import fmt_at, fmt_bytes, fmt_duration
 
 type Attributes = dict[str, Any]
 
+# Seconds since the start of what is active, when the list was made.
+DURATION = "siem.active.duration"
+
 
 @dataclass(frozen=True)
 class Column:
@@ -140,6 +143,66 @@ COLUMNS: dict[str, tuple[Column, ...]] = {
         Column("Details", _packet_detail, wrap=True),
     ),
 }
+
+
+_PID = Column("PID", _attr("process.pid"))
+_LASTS = Column("Duration", lambda a: fmt_duration(a[DURATION]))
+
+ACTIVE_COLUMNS: dict[str, tuple[Column, ...]] = {
+    "user": (_USER, Column("Service", _attr("siem.user.service")), _FROM, _PID, _LASTS),
+    "ssh": (
+        _USER,
+        Column("Client", _address),
+        Column("Method", _attr("siem.ssh.auth.method")),
+        Column("sshd PID", _attr("process.pid")),
+        _LASTS,
+    ),
+    "processes": (
+        Column("Login user", _attr("user.name")),
+        Column("Run as", _attr("process.user.name")),
+        _PID,
+        Column("Parent PID", _attr("process.parent_pid")),
+        Column("Command", _attr("process.command_line"), wrap=True),
+        _LASTS,
+    ),
+    "packet": (
+        Column("Protocol", _attr("network.protocol.name")),
+        Column("Client", _address),
+        Column("Server", lambda a: _address(a, "server")),
+        _LASTS,
+        Column("Last packet", lambda a: fmt_at(a["siem.packet.last"])),
+        Column("Packets", _attr("siem.packet.packets")),
+        Column("Size", lambda a: fmt_bytes(a["siem.packet.bytes"])),
+    ),
+}
+
+
+def active_columns(section: str) -> list[str]:
+    """The titles after the start, and before "Linked entries"."""
+    if section == OVERVIEW:
+        return ["Section", "User", "IP address", "Duration", "Details"]
+    return [c.title for c in ACTIVE_COLUMNS[section]]
+
+
+def active_row(section: str, metric: str, r: Record) -> dict[str, Any]:
+    a = r["attributes"]
+    if section == OVERVIEW:
+        cells = [
+            _cell(METRICS[metric].title),
+            _cell(a.get("user.name") or a.get("process.user.name")),
+            _cell(a.get("client.address")),
+            _cell(_LASTS.text(a)),
+            _cell(r["body"], wrap=True),
+        ]
+    else:
+        cells = [_cell(c.text(a), c.wrap) for c in ACTIVE_COLUMNS[section]]
+    return {
+        "at": r["timestamp"],
+        "time": fmt_at(r["timestamp"]),
+        "event": a.get(EVENT_ID),
+        "alert": None,
+        "cells": cells,
+    }
 
 
 def columns(section: str, alerts: bool) -> list[str]:

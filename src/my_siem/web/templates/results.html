@@ -1,21 +1,25 @@
+{% set title = {"logs": "Entries", "active": "Active", "alerts": "Alerts"}[view] %}
 {% from "chart.html" import line_chart %}
 {% from "notices.html" import show %}
 {{ show(notices, root) }}
 {% if chart %}{{ line_chart(chart) }}{% endif %}
 <section class="card"{% if disabled %} data-disabled{% endif %} aria-labelledby="results-title">
-  <h2 id="results-title">{{ "Alerts" if view == "alerts" else "Entries" }}</h2>
+  <h2 id="results-title">{{ title }}</h2>
   <p class="muted" id="results-summary">
     {%- if disabled %}Disabled.
-    {%- elif rows %}{{ first }} to {{ last }}, newest first. {{ f.describe() }}, as of {{ updated }}.
+    {%- elif rows %}{{ first }} to {{ last }}{% if total %} of {{ total }}{% endif %}, newest first. {{ "Started: " if view == "active" }}{{ f.describe() }}, as of {{ updated }}.
     {%- else %}Nothing found. {{ f.describe() }}, as of {{ updated }}.{% endif -%}
   </p>
+  {% if packets %}
+  <p class="muted">Connections opened before the siem started are unknown. One whose end was not captured stays listed: its last packet is then old.</p>
+  {% endif %}
   {% if reached %}
   <p class="notice">The search is wide and stopped at {{ reached }}. <a href="{{ root }}{{ f.section }}/{{ view }}?{{ older }}">Search further back</a>, or narrow the filters.</p>
   {% endif %}
   {# Focusable, so the keyboard can scroll a table wider than the screen. #}
-  <div class="table" tabindex="0" role="region" aria-label="{{ "Alerts" if view == "alerts" else "Entries" }} table"{% if disabled %} inert{% endif %}>
+  <div class="table" tabindex="0" role="region" aria-label="{{ title }} table"{% if disabled %} inert{% endif %}>
     <table aria-describedby="results-summary">
-      <thead><tr><th scope="col">Time</th>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">Linked entries</th></tr></thead>
+      <thead><tr><th scope="col">{{ "Started" if view == "active" else "Time" }}</th>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">Linked entries</th></tr></thead>
       <tbody>
         {% for r in rows %}
         <tr>

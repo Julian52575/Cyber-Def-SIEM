@@ -17,6 +17,7 @@ from http.client import HTTPConnection, HTTPException
 from pathlib import Path
 from typing import IO, Any
 
+from my_siem.active import Sessions
 from my_siem.clock import hour_start
 from my_siem.config import AUTO, JOURNALD, LISTEN_ADDRESS, Config, Layout, to_json
 from my_siem.detect import Detector
@@ -32,8 +33,9 @@ from my_siem.sources.access_log import resolve_access_log
 from my_siem.sources.audit import AuditdWatch
 from my_siem.sources.journal import AUTH, KERNEL, Journal
 from my_siem.sources.packets import Capture
+from my_siem.sources.proc import PROC, Processes
 from my_siem.sources.tail import LogFile
-from my_siem.state import State, write_json
+from my_siem.state import ActiveFile, State, write_json
 from my_siem.version import VERSION
 
 logger = logging.getLogger(__name__)
@@ -44,6 +46,8 @@ KERN_LOG = Path("/var/log/kern.log")
 BATCH = 2000
 IDLE = 1.0
 SAVE_EVERY = 5.0
+# With the wait between two turns, the list of what is active stays under 5 seconds old.
+ACTIVE_EVERY = 3.0
 AUDITD_EVERY = 10.0
 RESTART_FRONTEND = 5.0
 # A frontend that misses this many checks in a row hangs. It also gets that long to start.
@@ -94,6 +98,7 @@ class Backend:
         config: Config,
         gid: int | None = None,
         clock: Callable[[], float] = time.time,
+        proc: Path = PROC,
     ) -> None:
         self.layout = layout
         self.config = config
@@ -112,6 +117,9 @@ class Backend:
             logger.warning("reading the sources again from the start: %s", e)
             self.state = State()
         self._resumed = bool(self.state.sources)
+        self._processes = Processes(proc)
+        self._active = ActiveFile(layout.active, gid)
+        self._sessions = self._open_sessions()
         self._searcher = Searcher(layout.flogs)
         self.detector = Detector(config)
         self._parsers = Parsers(
@@ -146,7 +154,7 @@ class Backend:
         self._dirty = True
         self._caught_up = False
         self._error: str | None = None
-        self._next_save = self._next_auditd = 0.0
+        self._next_save = self._next_auditd = self._next_active = 0.0
         self._swept: int | None = None
         self._cpu = (time.monotonic(), time.process_time())
         self._cpu_percent = 0.0
@@ -254,6 +262,18 @@ class Backend:
             self._parsers.connections.learn(r)
             self.detector.feed(r)
 
+    def _open_sessions(self) -> Sessions:
+        if self.state.sessions is None:
+            self.state.sessions = Sessions()
+            try:
+                boot = self._processes.boot_time()
+            except (OSError, ValueError):
+                return self.state.sessions  # none could be confirmed
+            # No session outlives a reboot.
+            since = max(boot, self._clock() - LOGIN_SEARCH)
+            self.state.sessions.replay(self.layout.flogs, since)
+        return self.state.sessions
+
     def _find_login(self, pid: int, user: str, at: float) -> Record | None:
         """The login a session entry belongs to, when it is older than what is in memory."""
         groups = (
@@ -324,7 +344,8 @@ class Backend:
             self._caught_up = True
             self._seen.clear()
             self.store.compress_closed()
-            self._next_save = 0.0  # the pages say it is catching up until then
+            # The pages say it is catching up, and lack sessions, until then.
+            self._next_save = self._next_active = 0.0
         return False
 
     def _take_from(
@@ -358,6 +379,7 @@ class Backend:
         name = r["event_name"]
         keys = [name, "alerts"] if name.startswith(ALERT) else [name]
         self.state.counts[metric].add(keys, at_of(r), self._clock())
+        self._sessions.feed(r)
         self._dirty = True
         if (name, r["attributes"].get(POSITION)) not in self._seen:
             self._batch[metric].append(r)
@@ -385,6 +407,9 @@ class Backend:
         if now >= self._next_auditd:
             self._next_auditd = now + AUDITD_EVERY
             self.auditd_running = self._auditd.running()
+        if now >= self._next_active:
+            self._next_active = now + ACTIVE_EVERY
+            self._write_active(now)
         # Not while catching up, which fills closed hours.
         hour = hour_start(now - SETTLE)
         if not busy and hour != self._swept:
@@ -397,6 +422,19 @@ class Backend:
             self._next_save = now + SAVE_EVERY
             self.save()
             self._write_status()
+
+    def _write_active(self, now: float) -> None:
+        try:
+            boot = self._processes.boot_time()
+            processes = self._processes.running(boot)
+            self._sessions.confirm(self._processes, boot)
+        except (OSError, ValueError) as e:
+            # The list then gets old, and the page says so.
+            logger.warning("cannot list what is active: %s", e)
+            return
+        lists = {m: self._sessions.of(m) for m in ("user", "ssh")}
+        lists |= {"processes": processes, "packet": self._capture.active()}
+        self._active.write(lists, now)
 
     def save(self) -> None:
         """Only once everything read is written: the state says where to resume."""

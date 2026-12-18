@@ -12,7 +12,7 @@ from scapy.packet import Packet
 from scapy.sendrecv import AsyncSniffer
 
 from my_siem.config import PacketConfig
-from my_siem.flogs.record import INFO, WARN, Record, make
+from my_siem.flogs.record import INFO, WARN, Record, make, timestamp
 from my_siem.wire.http import parse_request, parse_response
 from my_siem.wire.net import (
     Connection,
@@ -72,6 +72,21 @@ class PacketReader:
         }
         body = f"{app} connection {_flow(c)} closed after {event.duration:.1f}s"
         return [*records, make("siem.packet.closed", now, body, attributes)]
+
+    def active(self) -> list[Record]:
+        """The open connections. Called from another thread than `read`, hence the copy."""
+        records = []
+        for c in list(self._tracker.flows.values()):
+            if not c.answered:
+                continue
+            attributes = self._attributes(c) | {
+                "siem.packet.last": timestamp(c.last),
+                "siem.packet.packets": c.packets,
+                "siem.packet.bytes": c.bytes,
+            }
+            body = f"{attributes['network.protocol.name']} connection {_flow(c)}"
+            records.append(make("siem.packet.open", c.started, body, attributes))
+        return records
 
     def _attributes(self, c: Connection) -> dict[str, Any]:
         app = self._apps.get(c.server_port)
@@ -212,6 +227,9 @@ class Capture:
             except queue.Empty:
                 break
         return records
+
+    def active(self) -> list[Record]:
+        return self._reader.active()
 
     def status(self) -> tuple[str, str]:
         if self._sniffer is None:

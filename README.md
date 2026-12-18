@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph disk["/etc/my_siem (group: read)"]
         flogs[("flogs/<br/>metric / date / hour")]
-        state[("state/<br/>positions, counts, status")]
+        state[("state/<br/>positions, counts, status,<br/>what is active")]
     end
 
     subgraph frontend["Frontend process (my_siem user): read-only"]
@@ -193,14 +193,14 @@ Linux does not log processes by default. Install `auditd`, put these rules in
 ```
 
 Add the same with `arch=b32` to cover 32-bit programs. While `auditd` is not running, the
-processes pages are disabled, and user activity lists only the commands run through `sudo`.
+processes logs and alerts pages are disabled, and user activity lists only the commands run through `sudo`.
 The siem checks every 10 seconds, so the pages recover without a restart. `auditd` normally
 cannot run in a container, such as the bastion.
 
 ## The webpage
 
 Every section has a **Logs** and an **Alerts** page, with the same layout: filters, a chart
-and a table, newest first. Pages refresh every 5 seconds: **Refresh every** changes the delay,
+and a table, newest first. Between them, most have an [**Active**](#active) page. Pages refresh every 5 seconds: **Refresh every** changes the delay,
 from 1 to 60 seconds, and the browser remembers it. **Pause refresh** stops it.
 
 | Section | Entries | From |
@@ -219,6 +219,26 @@ from 1 to 60 seconds, and the browser remembers it. **Pause refresh** stops it.
   the thresholds in use.
 - A search that reads for too long stops, and says how far back it went. Narrow the time to
   see further.
+
+### Active
+
+What is open or running right now, rather than what happened:
+
+| Section | Lists | From |
+| ------- | ----- | ---- |
+| Overview | All of the below | |
+| User activity, SSH | Sessions: logins without a logout, whose process still runs | The flogs and `/proc` |
+| Processes | Running processes, without kernel threads. Works without `auditd` | `/proc` |
+| Packet | Open connections that the server answered | Packet capture |
+
+- HTTP and HTTPS have none, as the web server only logs a request once it is over. Their open
+  connections are in Packet.
+- The list is made every 3 seconds or so. The page says when, and warns past 5 seconds.
+- The time filter applies to the start, and is empty by default.
+- Connections opened before the siem started are unknown, so a restart empties that list.
+- Each section lists the newest 2,000 at most, and says when there are more.
+- The siem only sees the processes of the machine or container it runs in. Not as root, it
+  may not see those of other users, if `/proc` is mounted with `hidepid`.
 
 ### Importing logs
 
@@ -248,11 +268,11 @@ curl 'localhost:8080/api/overview/logs?user=bob&from=2026-12-18T09:00&to=2026-12
 ```
 
 Sections are `overview`, `user`, `ssh`, `http`, `https`, `processes` and `packet`; views are
-`logs` and `alerts`.
+`logs`, `active` (not for `http` and `https`) and `alerts`.
 
 | Parameter | Value |
 | --------- | ----- |
-| `period` | `15m`, `1h`, `6h`, `24h` (default), `7d`, `30d` or `100d`, in whole minutes, hours or days |
+| `period` | `15m`, `1h`, `6h`, `24h` (default), `7d`, `30d` or `100d`, in whole minutes, hours or days. No default for `active` |
 | `from`, `to` | Exact times in Paris time, such as `2026-12-18T14:30`. They replace `period` |
 | `user` | A user name, or its start followed by `*`. Not for `http`, `https` and `packet` |
 | `ip` | An IP address, or its start followed by `*`. Not for `processes` |
@@ -263,7 +283,8 @@ Sections are `overview`, `user`, `ssh`, `http`, `https`, `processes` and `packet
 | `page` | 100 entries per page, from 1 |
 
 The answer holds `entries` (the records, plus their `metric`), `more` (whether there is
-another page) and `searched_back_to` (set when the search stopped early). A wrong filter gets
+another page) and `searched_back_to` (set when the search stopped early). For `active`, `as_of`
+replaces the latter: when the list was made. A wrong filter gets
 `422`. `GET /healthz` answers `{"status": "ok"}`. Only `GET` and `HEAD` are allowed, but for
 `POST /import`, used by the status page.
 
@@ -354,7 +375,7 @@ exists, else journald.
 ├── flogs/<metric>/<YYYY-MM-DD>/
 │   ├── <metric>.<YYYY-MM-DDTHH±hhmm>.flog.jsonl      the current hour
 │   └── <metric>.<YYYY-MM-DDTHH±hhmm>.flog.jsonl.gz   a closed hour
-└── state/            how far each source was read, the counts, the backend's status
+└── state/            how far each source was read, the counts, the backend's status, what is active
 ```
 
 One JSON line per entry, following the

@@ -1,14 +1,21 @@
 """What the backend keeps between runs, and tells the frontend."""
 
 import json
+import logging
 import os
 from pathlib import Path
 from typing import Any
 
+from my_siem.active import Sessions
+from my_siem.flogs.record import Record
 from my_siem.flogs.rollup import Rollup
 from my_siem.metrics import METRICS
 
+logger = logging.getLogger(__name__)
+
 FORMAT = 1
+# Entries listed per metric, newest first: a flood must not grow the file forever.
+MAX_LISTED = 2000
 
 
 def write_json(path: Path, data: dict[str, Any], gid: int | None) -> None:
@@ -32,6 +39,8 @@ class State:
         self.sources: dict[str, dict[str, Any]] = {}
         self.migration: dict[str, Any] = {}
         self.counts = {metric: Rollup() for metric in METRICS}
+        # None: never followed, to be found in the flogs.
+        self.sessions: Sessions | None = None
 
     @classmethod
     def load(cls, path: Path) -> "State":
@@ -46,6 +55,8 @@ class State:
         state.saved_at = data["saved_at"]
         state.sources = data["sources"]
         state.migration = data["migration"]
+        if "sessions" in data:
+            state.sessions = Sessions(data["sessions"])
         for metric, counts in data["counts"].items():
             if metric in state.counts:
                 state.counts[metric] = Rollup.from_json(counts)
@@ -58,6 +69,40 @@ class State:
             "sources": self.sources,
             "migration": self.migration,
             "counts": {m: r.to_json(now) for m, r in self.counts.items()},
+            **(
+                {"sessions": self.sessions.to_json()}
+                if self.sessions is not None
+                else {}
+            ),
         }
         write_json(path, data, gid)
         self.saved_at = now
+
+
+class ActiveFile:
+    """Its modification time says when the list was made, so that a list that did not
+    change costs no write."""
+
+    def __init__(self, path: Path, gid: int | None) -> None:
+        self._path = path
+        self._gid = gid
+        self._written: dict[str, Any] | None = None
+
+    def write(self, lists: dict[str, list[Record]], now: float) -> None:
+        data = {
+            metric: {
+                "total": len(records),
+                "entries": sorted(
+                    records, key=lambda r: str(r["timestamp"]), reverse=True
+                )[:MAX_LISTED],
+            }
+            for metric, records in lists.items()
+        }
+        try:
+            if data != self._written:
+                write_json(self._path, data, self._gid)
+                self._written = data
+            os.utime(self._path, (now, now))
+        except OSError as e:
+            self._written = None
+            logger.warning("cannot save %s: %s", self._path, e)

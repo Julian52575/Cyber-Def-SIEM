@@ -205,9 +205,9 @@ def test_the_chart_counts_entries(siem: Siem) -> None:
 
 
 def test_a_period_is_the_default_and_exact_times_replace_it() -> None:
-    f = Filters.read("ssh", False, {"period": "bogus"}, NOW)
+    f = Filters.read("ssh", "logs", {"period": "bogus"}, NOW)
     assert f.window is not None and f.describe() == "Last 24 hours"
-    f = Filters.read("ssh", False, {"from": "2026-12-18T12:00"}, NOW)
+    f = Filters.read("ssh", "logs", {"from": "2026-12-18T12:00"}, NOW)
     assert f.window is None and f.query().since == NOW
 
 

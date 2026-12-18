@@ -15,7 +15,8 @@ How the code is organised. For the architecture chart, usage and config keys, se
 The backend is one loop in one thread, about once a second when idle (`Backend.step`). Only
 the packet capture and the journald reader have their own threads, and hand their results
 over through a queue. The check that the frontend still answers also runs in a thread, which
-only sets a counter. Nothing else is shared, so there are no locks.
+only sets a counter. The loop also copies the capture's open connections to list them. Nothing
+else is shared, so there are no locks.
 
 ## Modules
 
@@ -31,7 +32,8 @@ only sets a counter. Nothing else is shared, so there are no locks.
 | `log.py` | The `[INFO]`, `[WARN]` and `[ERROR]` lines on stderr. Use `logging`, never `print` |
 | `parsers.py` | `Parsers`: the parser of each system log, and what they remember between lines |
 | `importer.py` | `Importer`: reads the logs again when the status page asks for it |
-| `state.py` | What the backend remembers across restarts |
+| `active.py` | `Sessions`: the logins without a logout yet |
+| `state.py` | What the backend remembers across restarts, and `ActiveFile`: what is active, for the frontend |
 | `clock.py` | Paris hours and days, DST included |
 
 `sources/`, what is read:
@@ -43,6 +45,7 @@ only sets a counter. Nothing else is shared, so there are no locks.
 | `syslog.py` | Splits a syslog line into time, program, PID and message |
 | `auth.py` | sshd, PAM, sudo and account lines; links the lines of an ssh connection |
 | `access_log.py`, `audit.py`, `kern.py` | The other system logs. `AuditdWatch` looks for auditd in `/proc` |
+| `proc.py` | `Processes`: what runs right now, from `/proc` |
 | `packets.py` | `Capture` sniffs, `PacketReader` turns packets into records |
 
 `flogs/`, what is written:
@@ -74,6 +77,19 @@ Pages work without JavaScript, except for the refresh.
 
 A followed file that shrinks or disappears is given 10 seconds (`GRACE`) for its rotated copy
 to show up, then raises `system_log_tampered`.
+
+## What is active
+
+Every 3 seconds the backend writes `state/active.json`: the open sessions, the processes and
+the open connections, as records like those of the flogs. The frontend filters them with the
+same `Query`.
+
+- The file's modification time says when the list was made, so a list that did not change is
+  only touched.
+- `Sessions` is saved with the reading positions, so the logouts read after a crash still find
+  their login. A state from an older version has none: they are then found in the flogs.
+- A crash or a reboot logs no logout. A session whose PID no longer runs, or was started again
+  after the login, is forgotten.
 
 ## Imports
 
@@ -114,5 +130,6 @@ immutable, so a page that refreshes only reads what was added to the current one
 **An activity**: produce the record in a parser, name it in `METRICS`, and test the parser
 with a real line.
 
-**A metric**: add it to `METRICS` and its columns to `COLUMNS` in `web/rows.py`, then give it
+**A metric**: add it to `METRICS` and its columns to `COLUMNS` in `web/rows.py` (and to `ACTIVE_COLUMNS`,
+with a list in `Backend._write_active`, if it has `has_active`), then give it
 a source in `Backend._make_feeds`. The pages, filters, folder and retention follow.

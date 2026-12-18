@@ -1,6 +1,8 @@
 """A siem in a temporary folder, reading made-up system logs at a made-up time."""
 
 import json
+import os
+import shutil
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,6 +18,7 @@ from my_siem.sources.audit import AuditdWatch
 
 # 2026-12-18 12:00:00 in Paris
 NOW = 1_797_591_600.0
+BOOT = NOW - 10 * 86400
 
 
 class Clock:
@@ -48,6 +51,39 @@ def access(
     )
 
 
+class Proc:
+    """A made-up /proc."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        root.mkdir()
+        (root / "stat").write_text(f"cpu 1 2 3\nbtime {int(BOOT)}\n")
+
+    def run(
+        self,
+        pid: int,
+        started: float,
+        command: str = "sshd: bob [priv]",
+        name: str = "sshd",
+        state: str = "S",
+        flags: int = 0,
+        login: str = "4294967295",
+    ) -> None:
+        folder = self.root / str(pid)
+        folder.mkdir(exist_ok=True)
+        ticks = round((started - BOOT) * os.sysconf("SC_CLK_TCK"))
+        between = " ".join(["0"] * 12)
+        (folder / "stat").write_text(
+            f"{pid} ({name}) {state} 1 1 1 0 -1 {flags} {between} {ticks} 0 0\n"
+        )
+        (folder / "status").write_text("Name:\tx\nUid:\t0\t0\t0\t0\n")
+        (folder / "cmdline").write_bytes(command.replace(" ", "\0").encode() + b"\0")
+        (folder / "loginuid").write_text(login)
+
+    def end(self, pid: int) -> None:
+        shutil.rmtree(self.root / str(pid))
+
+
 class Siem:
     """Runs a backend until it caught up, as many times as a test restarts it."""
 
@@ -57,6 +93,7 @@ class Siem:
         self.layout = Layout(root / "siem")
         self.var = root / "var"
         self.var.mkdir()
+        self.proc = Proc(root / "proc")
         self.config = Config(
             sources=SourcesConfig(
                 auth_log=str(self.var / "auth.log"),
@@ -73,7 +110,9 @@ class Siem:
             f.write("".join(lines))
 
     def start(self) -> Backend:
-        self.backend = Backend(self.layout, self.config, clock=self.clock)
+        self.backend = Backend(
+            self.layout, self.config, clock=self.clock, proc=self.proc.root
+        )
         self.turn()
         return self.backend
 
@@ -123,6 +162,13 @@ class Siem:
             for r in map(json.loads, read_raw(f.path))
             if name in r["event_name"]
         ]
+
+    def active(self, metric: str) -> list[dict[str, Any]]:
+        """What is listed as active after a few more seconds."""
+        self.clock.now += 4
+        self.turn()
+        data = json.loads(self.layout.active.read_text())
+        return list(data[metric]["entries"])
 
     def names(self) -> list[str]:
         return [r["event_name"] for m in METRICS for r in self.flogs(m)]

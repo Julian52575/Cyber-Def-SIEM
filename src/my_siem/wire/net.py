@@ -37,6 +37,9 @@ class Connection:
     started: float
     packets: int = 0
     bytes: int = 0
+    last: float = 0.0
+    # Whether the server sent anything: a scan or a flood may never get an answer.
+    answered: bool = False
 
     @property
     def key(self) -> FlowKey:
@@ -84,11 +87,12 @@ class ConnTracker:
                 if len(self.flows) >= MAX_FLOWS:
                     del self.flows[next(iter(self.flows))]
                 self.flows[(*src, *dst)] = conn
-                self._count(conn, pkt)
+                self._count(conn, pkt, now)
                 return ConnEvent(ConnKind.OPENED, conn, now)
             return None
 
-        self._count(conn, pkt)
+        self._count(conn, pkt, now)
+        conn.answered |= key[:2] != src
         if flags & (_FIN | _RST):
             del self.flows[key]
             return ConnEvent(ConnKind.CLOSED, conn, now, reset=bool(flags & _RST))
@@ -103,9 +107,10 @@ class ConnTracker:
         return key if key in self.flows else None
 
     @staticmethod
-    def _count(conn: Connection, pkt: Packet) -> None:
+    def _count(conn: Connection, pkt: Packet, now: float) -> None:
         conn.packets += 1
         conn.bytes += len(pkt)
+        conn.last = now
 
 
 def bpf_filter(ports: frozenset[int]) -> str:

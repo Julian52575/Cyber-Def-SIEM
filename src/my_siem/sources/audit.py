@@ -37,7 +37,7 @@ MAX_COMMAND = 4096
 
 
 @lru_cache(maxsize=256)
-def _name_of(uid: str) -> str:
+def name_of(uid: str) -> str:
     try:
         return pwd.getpwuid(int(uid)).pw_name
     except (KeyError, ValueError, OverflowError):
@@ -71,7 +71,7 @@ def _user(fields: dict[str, str], key: str) -> str | None:
     if uid is None or uid in UNSET:
         return None
     enriched = fields.get(key.upper())
-    return decode(enriched) if enriched else _name_of(uid)
+    return decode(enriched) if enriched else name_of(uid)
 
 
 def _command(execve: dict[str, str]) -> list[str]:

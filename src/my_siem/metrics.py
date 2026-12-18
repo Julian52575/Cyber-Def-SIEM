@@ -11,6 +11,8 @@ class Metric:
     activities: dict[str, str]
     has_user: bool
     has_ip: bool
+    # Whether its source tells what is open or running right now.
+    has_active: bool
 
 
 _REQUEST = "Request and reply"
@@ -30,6 +32,7 @@ METRICS: dict[str, Metric] = {
             },
             has_user=True,
             has_ip=True,
+            has_active=True,
         ),
         Metric(
             "ssh",
@@ -42,6 +45,7 @@ METRICS: dict[str, Metric] = {
             },
             has_user=True,
             has_ip=True,
+            has_active=True,
         ),
         Metric(
             "http",
@@ -53,6 +57,7 @@ METRICS: dict[str, Metric] = {
             },
             has_user=False,
             has_ip=True,
+            has_active=False,
         ),
         Metric(
             "https",
@@ -60,6 +65,7 @@ METRICS: dict[str, Metric] = {
             {"siem.https.request": _REQUEST},
             has_user=False,
             has_ip=True,
+            has_active=False,
         ),
         Metric(
             "processes",
@@ -71,6 +77,7 @@ METRICS: dict[str, Metric] = {
             },
             has_user=True,
             has_ip=False,
+            has_active=True,
         ),
         Metric(
             "packet",
@@ -85,6 +92,7 @@ METRICS: dict[str, Metric] = {
             },
             has_user=False,
             has_ip=True,
+            has_active=True,
         ),
     )
 }

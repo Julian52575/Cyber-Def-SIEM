@@ -43,6 +43,11 @@ class Layout:
         return self.root / "state" / "status.json"
 
     @property
+    def active(self) -> Path:
+        """What is open or running right now."""
+        return self.root / "state" / "active.json"
+
+    @property
     def imports(self) -> Path:
         """The last import of logs asked from the webpage."""
         return self.root / "state" / "import.json"

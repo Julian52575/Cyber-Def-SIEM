@@ -39,6 +39,7 @@ FIELDS = (
 )
 MAX_PAGE = 1000
 OVERVIEW = "overview"
+VIEWS = ("logs", "active", "alerts")
 
 
 def _when(text: str) -> float:
@@ -52,21 +53,30 @@ class Filters:
     """What the form shows, as typed, and what was wrong with it."""
 
     section: str  # a metric, or the overview
-    alerts: bool
+    view: str  # one of VIEWS
     values: dict[str, str]
     errors: dict[str, str] = field(default_factory=dict)
     now: float = field(default_factory=time.time)
 
     @classmethod
     def read(
-        cls, section: str, alerts: bool, params: Mapping[str, str], now: float
+        cls, section: str, view: str, params: Mapping[str, str], now: float
     ) -> "Filters":
         values = {k: params.get(k, "").strip()[:256] for k in FIELDS}
-        f = cls(section, alerts, values, now=now)
+        f = cls(section, view, values, now=now)
         if values["period"] not in PERIODS:
-            values["period"] = DEFAULT_PERIOD
+            # What is open for long is still active: no limit unless asked.
+            values["period"] = "" if f.active else DEFAULT_PERIOD
         f._check()
         return f
+
+    @property
+    def alerts(self) -> bool:
+        return self.view == "alerts"
+
+    @property
+    def active(self) -> bool:
+        return self.view == "active"
 
     def _check(self) -> None:
         v = self.values
@@ -88,7 +98,8 @@ class Filters:
                 self.errors["ip"] = (
                     "Enter an IP address such as 10.0.0.5, or its start such as 10.0.*"
                 )
-        if v["metric"] not in METRICS:
+        metric = METRICS.get(v["metric"])
+        if metric is None or (self.active and not metric.has_active):
             v["metric"] = ""
         if v["severity"] not in {str(n) for n in range(1, 11)}:
             v["severity"] = ""
@@ -102,7 +113,7 @@ class Filters:
     @property
     def window(self) -> Window | None:
         """The period, unless exact times replace it."""
-        if self.values["from"] or self.values["to"]:
+        if self.values["from"] or self.values["to"] or not self.values["period"]:
             return None
         return PERIODS[self.values["period"]][1]
 
@@ -120,7 +131,7 @@ class Filters:
             for word, name in (("from", "from"), ("to", "to"))
             if self.values[name]
         ]
-        return " ".join(ends).capitalize()
+        return " ".join(ends).capitalize() or "Any time"
 
     def metrics(self, available: list[str]) -> list[str]:
         if self.section != OVERVIEW:
@@ -147,7 +158,8 @@ class Filters:
 
     def query(self) -> Query:
         v = self.values
-        groups = [self._names()]
+        # Everything active is of one kind per metric.
+        groups = [] if self.active else [self._names()]
         for value, keys in (
             (v["user"], ("user.name", "process.user.name")),
             (v["ip"], ("client.address", "server.address")),
@@ -165,6 +177,14 @@ class Filters:
             # The minute named is included.
             until = _when(v["to"]) + 60 if v["to"] else self.now + 86400
         return Query(since, until, tuple(groups))
+
+    def tab(self, view: str) -> str:
+        """The query string that leads to another view with the filters they share."""
+        changes = dict.fromkeys(("page", "activity", "alert", "severity"), "")
+        if view != self.view and "active" in (view, self.view):
+            # Time filters the entries there, and the start here.
+            changes |= dict.fromkeys(("period", "from", "to"), "")
+        return self.url(**changes)
 
     def url(self, **changes: str) -> str:
         """The query string of these filters, without those left empty."""

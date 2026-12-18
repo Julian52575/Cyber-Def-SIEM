@@ -2,10 +2,10 @@
 {% macro error(name) %}{% if f.errors[name] %}<span class="error" id="{{ name }}-error">{{ f.errors[name] }}</span>{% endif %}{% endmacro %}
 {% macro invalid(name) %}{% if f.errors[name] %} aria-invalid="true" aria-describedby="{{ name }}-error"{% endif %}{% endmacro %}
 {% block content %}
-<nav class="views" aria-label="Logs or alerts">
+<nav class="views" aria-label="Logs, active or alerts">
   <ul>
-    {% for id, name in (("logs", "Logs"), ("alerts", "Alerts")) %}
-    <li><a href="{{ root }}{{ current }}/{{ id }}?{{ f.url(page="1", activity="", alert="", severity="") }}"{% if id == view %} aria-current="page"{% endif %}>{{ name }}</a></li>
+    {% for id in views %}
+    <li><a href="{{ root }}{{ current }}/{{ id }}?{{ f.tab(id) }}"{% if id == view %} aria-current="page"{% endif %}>{{ id | capitalize }}</a></li>
     {% endfor %}
   </ul>
 </nav>
@@ -17,8 +17,11 @@
   {% endif %}
   <fieldset{% if disabled %} disabled{% endif %}>
     <legend>Filters</legend>
-    <label>Period
+    <label>{{ "Started" if view == "active" else "Period" }}
       <select name="period">
+        {% if view == "active" %}
+        <option value="">Any time</option>
+        {% endif %}
         {% for id, name in periods %}
         <option value="{{ id }}"{% if id == f.values.period %} selected{% endif %}>{{ name }}</option>
         {% endfor %}
@@ -62,7 +65,7 @@
         {% endfor %}
       </select>
     </label>
-    {% else %}
+    {% elif view == "alerts" %}
     <label>Alert
       <select name="alert">
         <option value="">All</option>
