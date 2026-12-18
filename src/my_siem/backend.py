@@ -39,7 +39,7 @@ from my_siem.metrics import METRICS
 from my_siem.parsers import Parsed, Parsers
 from my_siem.sources.access_log import resolve_access_log
 from my_siem.sources.audit import AuditdWatch
-from my_siem.sources.journal import AUTH, KERNEL, Journal
+from my_siem.sources.journal import KERNEL_FILTERS, LOGIN_FILTERS, Journal
 from my_siem.sources.packets import Capture
 from my_siem.sources.proc import PROC, Processes
 from my_siem.sources.source import Source
@@ -189,7 +189,11 @@ class Backend:
             _Feed(
                 "auth_log",
                 _source(
-                    cfg.auth_log, AUTH_LOG, AUTH, saved.get("auth_log"), self._clock
+                    cfg.auth_log,
+                    AUTH_LOG,
+                    LOGIN_FILTERS,
+                    saved.get("auth_log"),
+                    self._clock,
                 ),
                 parse["auth_log"],
                 cfg.auth_log if cfg.auth_log != AUTO else str(AUTH_LOG),
@@ -209,7 +213,11 @@ class Backend:
             _Feed(
                 "kern_log",
                 _source(
-                    cfg.kern_log, KERN_LOG, KERNEL, saved.get("kern_log"), self._clock
+                    cfg.kern_log,
+                    KERN_LOG,
+                    KERNEL_FILTERS,
+                    saved.get("kern_log"),
+                    self._clock,
                 ),
                 parse["kern_log"],
                 cfg.kern_log if cfg.kern_log != AUTO else str(KERN_LOG),

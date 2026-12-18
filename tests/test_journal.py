@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from my_siem.sources import journal
-from my_siem.sources.journal import AUTH, Entry, Journal, parse_entry
+from my_siem.sources.journal import LOGIN_FILTERS, Entry, Journal, parse_entry
 
 
 def line(cursor: str, message: object = "hello", **fields: object) -> str:
@@ -76,18 +76,18 @@ def test_it_is_followed_and_resumed_after_the_last_entry(
     journalctl: Callable[[str, str], Path],
 ) -> None:
     called = journalctl(f"{line('c1')}\nnoise\n{line('c2')}\n", "exit 0")
-    source = Journal(AUTH)
+    source = Journal(LOGIN_FILTERS)
     assert [e.cursor for e in read_until(source, lambda x: len(x) == 2)] == ["c1", "c2"]
     saved = source.state()
     source.close()
     assert saved["cursor"] == "c2"
 
-    resumed = Journal(AUTH, saved)
+    resumed = Journal(LOGIN_FILTERS, saved)
     read_until(resumed, lambda x: len(x) == 2)
     resumed.close()
     first, second = called.read_text().splitlines()
     assert "--after-cursor" not in first
-    assert first.endswith(" ".join(AUTH))
+    assert first.endswith(" ".join(LOGIN_FILTERS))
     assert "--after-cursor=c2" in second
 
 
@@ -95,7 +95,7 @@ def test_a_journalctl_that_stops_is_reported_then_started_again(
     journalctl: Callable[[str, str], Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     called = journalctl("", "exit 3")
-    source = Journal(AUTH)
+    source = Journal(LOGIN_FILTERS)
     read_until(source, lambda _: source.status()[0] == "failed")
     assert source.status() == ("failed", "journalctl stopped (exit 3)")
     assert len(called.read_text().splitlines()) == 1  # not again right away
@@ -110,7 +110,7 @@ def test_a_missing_journalctl_is_reported(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("PATH", str(tmp_path))
-    source = Journal(AUTH)
+    source = Journal(LOGIN_FILTERS)
     assert source.read(10) == []
     status, detail = source.status()
     assert status == "failed"

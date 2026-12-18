@@ -13,8 +13,8 @@ from my_siem.sources.source import History, Source
 from my_siem.sources.syslog import Message
 
 # The facilities rsyslog files in auth.log (auth, authpriv), and what it files in kern.log.
-AUTH = ("SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10")
-KERNEL = ("_TRANSPORT=kernel",)
+LOGIN_FILTERS = ("SYSLOG_FACILITY=4", "SYSLOG_FACILITY=10")
+KERNEL_FILTERS = ("_TRANSPORT=kernel",)
 RETRY = 30.0
 BATCH = 2000
 # Entries this recent may not have been followed yet: they are not read again.
