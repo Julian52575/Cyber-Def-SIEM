@@ -1,3 +1,4 @@
+import time
 from pathlib import Path
 
 from my_siem.sources.audit import AuditdWatch, AuditParser, decode
@@ -90,9 +91,11 @@ def test_an_event_without_end_is_taken_after_a_while() -> None:
     now = [0.0]
     parser = AuditParser(lambda: now[0])
     feed(parser, sysc(1), rec(1, "EXECVE", 'argc=1 a0="ls"'))
-    assert parser.flush() == [] and parser.pending
+    assert parser.flush() == []
+    assert parser.pending
     now[0] = 3.0
-    assert len(parser.flush()) == 2 and not parser.pending
+    assert len(parser.flush()) == 2
+    assert not parser.pending
 
 
 def test_decodes_quoted_and_hexadecimal_values() -> None:
@@ -110,3 +113,16 @@ def test_auditd_is_found_without_systemd_and_looked_for_again(tmp_path: Path) ->
     assert watch.running()
     (tmp_path / "2" / "comm").write_text("other\n")
     assert not watch.running()
+
+
+def test_a_long_value_is_read_quickly() -> None:
+    lines = [
+        sysc(1),
+        rec(1, "EXECVE", f'argc=2 a0="ls" {"x" * 50_000} a1[0]=41 a1[1]=42'),
+    ]
+    parser = AuditParser()
+    start = time.perf_counter()
+    feed(parser, *lines)
+    assert time.perf_counter() - start < 1
+    [(_, entry), _] = parser.parse(rec(1, "EOE", ""), "g:2")
+    assert entry.record["attributes"]["process.command_line"] == "ls AB"

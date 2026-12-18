@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from my_siem.wire.http import HttpRequest, match_rules, parse_request, parse_response
@@ -35,6 +37,8 @@ def test_parses_the_status_of_a_response() -> None:
         ("/../../etc/passwd", "curl", "path_traversal"),
         ("/%2e%2e/%2e%2e/etc/shadow", "curl", "path_traversal"),
         ("/item?id=1+UNION+SELECT+password+FROM+users", "curl", "sql_injection"),
+        ("/item?id=1+union/**/all+select+1", "curl", "sql_injection"),
+        ("/item?id=1+union/*a*b*//**/select+1", "curl", "sql_injection"),
         ("/login?u=admin'+or+'1'='1", "curl", "sql_injection"),
         ("/q?s=%3Cscript%3Ealert(1)%3C/script%3E", "curl", "xss"),
         ("/ping?h=127.0.0.1;cat+/etc/hosts", "curl", "command_injection"),
@@ -60,3 +64,10 @@ def test_ordinary_requests_match_no_rule(target: str) -> None:
     req = parse_request(get(target, "Mozilla/5.0 (X11; Linux x86_64) Firefox/140.0"))
     assert req is not None
     assert match_rules(req) == []
+
+
+@pytest.mark.parametrize("repeated", ["*//*", "/**/", "union/*", "+", "' or "])
+def test_a_request_cannot_make_the_rules_run_for_long(repeated: str) -> None:
+    start = time.perf_counter()
+    match_rules(HttpRequest("GET", "union/*" + repeated * 120, "1.1"))
+    assert time.perf_counter() - start < 1

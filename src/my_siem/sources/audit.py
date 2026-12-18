@@ -18,7 +18,8 @@ _HEADER = re.compile(
     r"^(?:node=\S+ )?type=(?P<type>\S+) msg=audit\((?P<at>\d+\.\d+):(?P<serial>\d+)\): ?"
     r"(?P<body>.*)$"
 )
-_FIELD = re.compile(r"""(\w+(?:\[\d+\])?)=("[^"]*"|'[^']*'|\S*)""")
+# Possessive, and only from the start of a word: linear on a long value without "=".
+_FIELD = re.compile(r"""\b(\w++(?:\[\d++\])?)=("[^"]*"|'[^']*'|\S*)""")
 _ARG = re.compile(r"^a(\d+)(?:\[(\d+)\])?$")
 # auid of processes no login started (services).
 UNSET = {"4294967295", "-1", "unset"}

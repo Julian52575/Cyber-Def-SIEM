@@ -64,8 +64,10 @@ def parse_response(payload: bytes) -> int | None:
 # Matched against the lowercased target, both as sent and URL-decoded.
 TARGET_RULES: dict[str, re.Pattern[str]] = {
     "path_traversal": re.compile(r"\.\.[/\\]|%2e%2e|%252e"),
+    # One way to read each comment: these run on what attackers send, so a request
+    # must not be able to make them backtrack for long.
     "sql_injection": re.compile(
-        r"union(\s|\+|/\*.*?\*/)+(all\s+)?select|'\s*(or|and)\s+'?\w+'?\s*=|"
+        r"union(?:[\s+]|/\*(?:[^*]|\*(?!/))*+\*/)++(all\s+)?select|'\s*(or|and)\s+'?\w+'?\s*=|"
         r"\bor\s+1\s*=\s*1|sleep\(\s*\d|benchmark\(|information_schema"
     ),
     "xss": re.compile(r"<\s*script|javascript:|on(error|load|mouseover)\s*=|<\s*svg"),
