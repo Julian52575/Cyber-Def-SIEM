@@ -634,12 +634,13 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/static/{name}", responses=NOT_FOUND)
-    def static(name: str) -> Response:
+    def static(name: str, v: str = "") -> Response:
         if name not in pages.assets:
             raise HTTPException(404, "no such file")
         data, kind = pages.assets[name]
         headers = {
-            "Cache-Control": "max-age=86400",
+            # A script imported by another has no version: it must never be a stale one.
+            "Cache-Control": "max-age=86400" if v else "no-cache",
             "X-Content-Type-Options": "nosniff",
         }
         return Response(data, media_type=kind, headers=headers)

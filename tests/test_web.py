@@ -13,6 +13,7 @@ from my_siem.web.app import create_app
 from my_siem.web.filters import Filters
 from my_siem.web.rows import COLUMNS
 
+SAFE_JS = Path(__file__).parent.parent / "src/my_siem/web/static/safe.js"
 CSS = Path(__file__).parent.parent / "src/my_siem/web/static/style.css"
 LOGIN = "Accepted password for bob from 10.0.0.5 port 5022 ssh2"
 OPENED = "pam_unix(sshd:session): session opened for user bob(uid=1000) by (uid=0)"
@@ -347,3 +348,30 @@ def test_the_logo_is_the_icon(siem: Siem) -> None:
     [url] = re.findall(r'rel="icon".*? href="([^"]+)"', c.get("/status").text)
     r = c.get(url.removeprefix("."))
     assert (r.status_code, r.headers["content-type"]) == (200, "image/png")
+
+
+def test_refreshed_parts_only_use_what_safe_js_keeps() -> None:
+    """It drops the rest, so a template using more would lose it on the first refresh."""
+    script = SAFE_JS.read_text()
+    kept = {
+        name: set(re.findall(r'"([^"]+)"', listed))
+        for name, listed in re.findall(
+            r"const (\w+) = new Set\(\[(.*?)\]\)", script, re.DOTALL
+        )
+    }
+    templates = SAFE_JS.parent.parent / "templates"
+    for name in ("results.html", "import.html", "chart.html", "notices.html"):
+        text = re.sub(r"\{#.*?#\}", "", (templates / name).read_text(), flags=re.DOTALL)
+        # What Jinja prints is never a tag or an attribute name.
+        text = re.sub(r"\{\{.*?\}\}", "x", text, flags=re.DOTALL)
+        text = re.sub(r"\{%.*?%\}", " ", text, flags=re.DOTALL)
+        for tag, inside in re.findall(r"<([a-z][a-z0-9]*)([^>]*)>", text):
+            assert tag in kept["TAGS"], name
+            names = set(re.findall(r"([\w-]+)", re.sub(r'"[^"]*"', "", inside)))
+            assert names <= kept["ATTRIBUTES"] | {"href", "style"}, name
+
+
+def test_scripts_are_only_cached_under_their_version(siem: Siem) -> None:
+    c = client(siem)
+    assert c.get("/static/safe.js").headers["cache-control"] == "no-cache"
+    assert "max-age" in c.get("/static/safe.js?v=1").headers["cache-control"]

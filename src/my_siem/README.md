@@ -61,6 +61,7 @@ else is shared, so there are no locks.
 `wire/` parses HTTP, TLS and TCP, and knows the attack patterns (`wire/http.py`). `web/`
 holds the pages: `app.py` (routes), `filters.py`, `rows.py` (the columns of each metric),
 `charts.py`, the templates, and `live.js`, which fetches the page's `fragment` every 5 s.
+`safe.js` inserts it, with only the tags and attributes it lists: add those a template needs.
 Pages work without JavaScript, except for the refresh.
 
 ## Nothing lost, nothing twice

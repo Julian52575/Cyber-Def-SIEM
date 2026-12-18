@@ -1,4 +1,6 @@
 // The status page's log import: ask for an estimate, show it, then import on a second click.
+import { showHtml } from "./safe.js";
+
 const form = document.getElementById("import-form");
 const job = document.getElementById("import-job");
 const message = document.getElementById("import-status");
@@ -47,8 +49,7 @@ async function send(request) {
 async function show() {
   const res = await fetch(`${form.dataset.url}/job`, { cache: "no-store" });
   if (!res.ok || res.redirected) throw new Error(`HTTP ${res.status}`);
-  // Rendered by the server with autoescaping on; the CSP runs no inline script.
-  job.innerHTML = await res.text();
+  showHtml(job, await res.text());
 }
 
 // Until the job `id` ends; without one, the job already running.

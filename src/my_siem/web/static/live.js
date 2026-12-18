@@ -1,5 +1,7 @@
 // Refreshes the results in place, and switches the theme. Every page works without it.
 // Polled, not streamed: some proxies hold a never-ending response forever.
+import { showHtml } from "./safe.js";
+
 const results = document.getElementById("results");
 const live = document.getElementById("live");
 const toggle = document.getElementById("live-toggle");
@@ -42,8 +44,7 @@ async function refresh() {
       if (!paused && !inUse()) {
         const open = results.querySelector("details")?.open;
         const scrolled = results.querySelector(".table")?.scrollLeft ?? 0;
-        // Rendered by the server with autoescaping on; the CSP runs no inline script.
-        results.innerHTML = html;
+        showHtml(results, html);
         if (open) results.querySelector("details")?.setAttribute("open", "");
         results.querySelector(".table").scrollLeft = scrolled;
         // The filters are outside: reload to disable them too.
