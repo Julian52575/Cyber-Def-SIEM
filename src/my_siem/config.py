@@ -1,10 +1,13 @@
 """On-disk layout under one root, and the settings read from config/siem.json."""
 
 import json
+import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ROOT = Path("/etc/my_siem")
 AUTO = "auto"
@@ -291,12 +294,12 @@ def prototype_settings(folder: Path) -> dict[str, Any]:
     return data
 
 
-def load_config(layout: Layout, warn: Callable[[str], None]) -> Config:
+def load_config(layout: Layout) -> Config:
     """Read config/siem.json; when missing, write it, taking over the prototype's."""
     path = layout.config
 
     def unknown(key: str) -> None:
-        warn(f"{path}: ignoring unknown key {key!r}")
+        logger.warning("%s: ignoring unknown key %r", path, key)
 
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -312,9 +315,11 @@ def load_config(layout: Layout, warn: Callable[[str], None]) -> Config:
             # "x": never clobber a file created between the read and this write.
             with path.open("x", encoding="utf-8") as out:
                 out.write(json.dumps(to_json(config), indent=2) + "\n")
-            warn(f"no config at {path}, created it")
+            logger.info("no config at %s, created it", path)
         except OSError as e:
-            warn(f"no config at {path} and cannot create it ({e}), using defaults")
+            logger.warning(
+                "no config at %s and cannot create it (%s), using defaults", path, e
+            )
         return config
     except OSError as e:
         raise ConfigError(f"cannot read {path}: {e}") from e

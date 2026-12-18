@@ -69,13 +69,13 @@ def pid(frontend: Frontend) -> int | None:
 
 
 def test_a_frontend_that_hangs_is_replaced(
-    start: Callable[[str], Frontend], capsys: pytest.CaptureFixture[str]
+    start: Callable[[str], Frontend], caplog: pytest.LogCaptureFixture
 ) -> None:
     frontend = start(HANGS)
     first = pid(frontend)
     assert watch_until(frontend, lambda: pid(frontend) not in (None, first), 15)
     assert frontend._missed == 0
-    assert "does not answer" in capsys.readouterr().err
+    assert "does not answer" in caplog.text
 
 
 def test_a_frontend_that_answers_is_left_alone(

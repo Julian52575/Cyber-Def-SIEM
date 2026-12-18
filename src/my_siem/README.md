@@ -27,7 +27,8 @@ only sets a counter. Nothing else is shared, so there are no locks.
 | `alerts.py` | `ALERTS`: each alert's metric, severity and popup text |
 | `detect.py` | `Detector`: one entry in, its alerts out. `RateDetector` counts hits per key |
 | `backend.py` | `Backend` (the loop), `Frontend` (starts it and watches it), `run` |
-| `frontend.py` | Binds the port, loads everything, then gives up root |
+| `frontend.py` | Binds the port, loads everything (`warm_up`), then gives up root |
+| `log.py` | The `[INFO]`, `[WARN]` and `[ERROR]` lines on stderr. Use `logging`, never `print` |
 | `state.py` | What the backend remembers across restarts |
 | `clock.py` | Paris hours and days, DST included |
 

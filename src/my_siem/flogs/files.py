@@ -7,10 +7,10 @@ gives records newest first, whenever they were written.
 """
 
 import gzip
+import logging
 import os
 import re
 import shutil
-import sys
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import suppress
@@ -20,6 +20,8 @@ from pathlib import Path
 
 from my_siem.clock import HOUR, hour_start, local
 from my_siem.flogs.record import Record, at_of, dumps
+
+logger = logging.getLogger(__name__)
 
 MB = 1024 * 1024
 # With the UTC offset: when DST ends, 02:00 comes twice, as +0200 then +0100.
@@ -99,7 +101,7 @@ def read_raw(path: Path, offset: int = 0) -> Iterator[bytes]:
                 yield line
     except (EOFError, OSError) as e:
         if not isinstance(e, FileNotFoundError):
-            print(f"my_siem: warning: cannot read {path}: {e}", file=sys.stderr)
+            logger.warning("cannot read %s: %s", path, e)
 
 
 class FlogStore:

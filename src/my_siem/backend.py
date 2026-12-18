@@ -2,6 +2,7 @@
 
 import fcntl
 import json
+import logging
 import os
 import re
 import shutil
@@ -36,6 +37,8 @@ from my_siem.sources.syslog import Message, parse_line
 from my_siem.sources.tail import Line, LogFile
 from my_siem.state import State, write_json
 from my_siem.version import VERSION
+
+logger = logging.getLogger(__name__)
 
 AUTH_LOG = Path("/var/log/auth.log")
 KERN_LOG = Path("/var/log/kern.log")
@@ -109,7 +112,7 @@ class Backend:
             self.state = State.load(layout.state)
         except (OSError, ValueError, KeyError, TypeError) as e:
             # Every flog is then checked, so nothing is lost but the counts.
-            _warn(f"reading the sources again from the start: {e}")
+            logger.warning("reading the sources again from the start: %s", e)
             self.state = State()
         self._resumed = bool(self.state.sources)
         self._searcher = Searcher(layout.flogs)
@@ -379,7 +382,7 @@ class Backend:
                         self.store.trim(metric, now)
         except OSError as e:
             if self._error is None:
-                _warn(f"cannot write the flogs, trying again: {e}")
+                logger.warning("cannot write the flogs, trying again: %s", e)
             self._error = str(e)
             self._write_status()
             return False
@@ -398,7 +401,7 @@ class Backend:
             try:
                 self.store.sweep(list(METRICS), now)
             except OSError as e:
-                _warn(f"cannot compress or delete flogs: {e}")
+                logger.warning("cannot compress or delete flogs: %s", e)
         if now >= self._next_save and not self._audit.pending:
             self._next_save = now + SAVE_EVERY
             self.save()
@@ -414,7 +417,7 @@ class Backend:
                 self.state.save(self.layout.state, self._clock(), self._gid)
                 self._dirty = False
             except OSError as e:
-                _warn(f"cannot save {self.layout.state}: {e}")
+                logger.warning("cannot save %s: %s", self.layout.state, e)
 
     def status(self) -> dict[str, Any]:
         wall, cpu = time.monotonic(), time.process_time()
@@ -453,7 +456,7 @@ class Backend:
         try:
             write_json(self.layout.status, self.status(), self._gid)
         except OSError as e:
-            _warn(f"cannot save {self.layout.status}: {e}")
+            logger.warning("cannot save %s: %s", self.layout.status, e)
 
     def start(self) -> None:
         self._capture.start()
@@ -468,10 +471,6 @@ class Backend:
         for feed in self._feeds:
             feed.source.close()
         self._lock.close()
-
-
-def _warn(message: str) -> None:
-    print(f"my_siem: warning: {message}", file=sys.stderr, flush=True)
 
 
 class Frontend:
@@ -494,7 +493,7 @@ class Frontend:
     def watch(self) -> None:
         now = time.monotonic()
         if self._process is not None and self._process.poll() is not None:
-            _warn(f"the frontend stopped (exit {self._process.returncode})")
+            logger.warning("the frontend stopped (exit %d)", self._process.returncode)
             self._process = None
             self._start_at = now + RESTART_FRONTEND
         if self._process is None:
@@ -504,7 +503,7 @@ class Frontend:
                 self._missed = 0
                 self._check_at = now + CHECK_FRONTEND
         elif self._missed >= MAX_MISSED:
-            _warn("the frontend does not answer, killing it")
+            logger.warning("the frontend does not answer, killing it")
             # Not SIGTERM: a process that hangs may never handle it.
             self._process.kill()
             self._process.wait()

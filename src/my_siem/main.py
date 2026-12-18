@@ -1,6 +1,7 @@
 """Entry point: `my_siem` runs the backend, which starts the frontend in its own process."""
 
 import argparse
+import logging
 import os
 import pwd
 import signal
@@ -9,8 +10,12 @@ import threading
 from pathlib import Path
 from typing import NoReturn
 
+from my_siem import log
 from my_siem.config import DEFAULT_ROOT, Config, ConfigError, Layout, load_config
 from my_siem.version import VERSION
+
+# Not __name__, which is "__main__" here.
+logger = logging.getLogger("my_siem")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -38,11 +43,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _fail(message: str) -> NoReturn:
-    sys.exit(f"my_siem: error: {message}")
-
-
-def _warn(message: str) -> None:
-    print(f"my_siem: warning: {message}", file=sys.stderr, flush=True)
+    logger.error(message)
+    sys.exit(1)
 
 
 def service_account(config: Config) -> pwd.struct_passwd | None:
@@ -65,11 +67,13 @@ def service_account(config: Config) -> pwd.struct_passwd | None:
 
 def main(argv: list[str] | None = None) -> None:
     args = build_parser().parse_args(argv)
+    log.setup()
+    if args.child:
+        # The backend already said it: both read the same file.
+        logging.getLogger("my_siem.config").setLevel(logging.ERROR)
     layout = Layout(args.path.resolve())
     try:
-        # Only the backend's warnings: both read the same file.
-        warn = _warn if args.process == "backend" else lambda _: None
-        config = load_config(layout, warn)
+        config = load_config(layout)
         account = service_account(config)
     except ConfigError as e:
         _fail(str(e))
@@ -80,20 +84,17 @@ def main(argv: list[str] | None = None) -> None:
         try:
             serve(layout, config, account, args.child)
         except OSError as e:
-            _fail(f"cannot serve the webpage on port {config.port}: {e}")
+            _fail(f"cannot serve the webpage: {e}")
         return
 
     # Imported here: the frontend has no use for Scapy.
+    log.adopt_scapy()
     from my_siem.backend import run
 
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    print(
-        f"my_siem: watching, webpage on http://127.0.0.1:{config.port}/",
-        file=sys.stderr,
-        flush=True,
-    )
+    logger.info("watching, webpage on http://127.0.0.1:%d/", config.port)
     try:
         run(layout, config, account.pw_gid if account else None, stop)
     except (OSError, RuntimeError) as e:

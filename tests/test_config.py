@@ -1,4 +1,5 @@
 import json
+import logging
 from pathlib import Path
 
 import pytest
@@ -12,8 +13,16 @@ def load(root: Path, data: object | None = None) -> tuple[Config, list[str]]:
     if data is not None:
         layout.config.parent.mkdir(parents=True, exist_ok=True)
         layout.config.write_text(data if isinstance(data, str) else json.dumps(data))
-    warnings: list[str] = []
-    return load_config(layout, warnings.append), warnings
+    messages: list[str] = []
+    handler = logging.Handler()
+    handler.emit = lambda r: messages.append(r.getMessage())  # type: ignore[method-assign]
+    logger = logging.getLogger("my_siem.config")
+    logger.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    try:
+        return load_config(layout), messages
+    finally:
+        logger.removeHandler(handler)
 
 
 def test_a_missing_config_is_written_then_read_back(tmp_path: Path) -> None:

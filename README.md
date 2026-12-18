@@ -153,6 +153,17 @@ my_siem [-h] [--version] [--path PATH] [backend | frontend]
 Everything else is in the [config](#configuration). Only one backend can run per root
 folder. Stop it with Ctrl+C or `SIGTERM`.
 
+Both processes report on stderr, each line headed by its level:
+
+```
+[INFO] watching, webpage on http://127.0.0.1:8080/
+[WARN] the frontend stopped (exit -9)
+[ERROR] no user 'my_siem': the frontend must not run as root. Create it with
+```
+
+`[INFO]` is normal, `[WARN]` is a problem the siem works around, and `[ERROR]` one that stops
+the process. These messages are about the siem itself: the alerts are on the webpage.
+
 ## Preparing the host
 
 ### nginx
