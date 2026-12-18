@@ -173,16 +173,16 @@ class _Sizes:
 
     def __init__(self) -> None:
         self._packed = {m: zlib.compressobj() for m in METRICS}
-        self._sizes = dict.fromkeys(METRICS, 0)
+        self._bytes = dict.fromkeys(METRICS, 0)
 
     def add(self, metric: str, line: bytes) -> None:
-        self._sizes[metric] += len(self._packed[metric].compress(line))
+        self._bytes[metric] += len(self._packed[metric].compress(line))
 
     def grown(self) -> dict[str, int]:
         """By metric, only those that have new entries. Ends the count."""
         for m, z in self._packed.items():
-            self._sizes[m] += len(z.flush())
-        return {m: n for m, n in self._sizes.items() if n > 8}  # an empty zlib stream
+            self._bytes[m] += len(z.flush())
+        return {m: n for m, n in self._bytes.items() if n > 8}  # an empty zlib stream
 
 
 @dataclass

@@ -607,7 +607,8 @@ def create_app(
     def index(request: Request) -> HTMLResponse:
         # Served in place: a redirect behind a proxy can lose the port.
         theme = request.cookies.get(THEME_COOKIE)
-        return html(pages.page(filters(request, OVERVIEW, "logs"), "./", theme))
+        f = Filters.read(OVERVIEW, "logs", request.query_params, clock())
+        return html(pages.page(f, "./", theme))
 
     @app.get("/status")
     def status(request: Request) -> HTMLResponse:
