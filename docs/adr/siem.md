@@ -23,6 +23,7 @@ The current prototype was made on-the-fly, without much thought. Now that we hav
 | formatted logs or flogs | the linux system logs converted to a format that the siem handles more easily                                                                                                                                                           |
 | event                   | any activity on the linux system that resulted in a linux system log. Have correlation between multiple log files, such as ssh user connection being 1 event composed of 2 entries: 1 ssh + 1 user entries. 1 log event = 1 flogs event |
 | (f)logs entry           | one activity logged in one metric. An event is made of one or more entries.                                                                                                                                                             |
+| active                  | what is open or running right now, such as a connected ssh user. A current state, not a log: it is not written to the flogs                                                                                                             |
 | overview page           | a page allowing the user to perform search on different metrics at once                                                                                                                                                                 |
 
 ## Philosophy
@@ -46,7 +47,7 @@ The siem has 2 processes: 1 read-only frontend that serves the http webpage, and
   - The webpage must comply with WCAG 2.2 level AA.
   - Features and information can be clearly distinguished.
 - The siem must have 1 section per metrics for focused view:
-  - All metrics will be split in 2: log and alert browsing.
+  - All metrics will be split in 3, in this order: log browsing, [active](#active) and alert browsing. A metric whose source cannot tell what is active has no active sub-section.
   - Each metric page follow the same template.
   - The page must offer a filter widget that changes what entries are displayed on the table.
   - The page must expose the entries as a table.
@@ -57,7 +58,7 @@ The siem has 2 processes: 1 read-only frontend that serves the http webpage, and
     - Why: which attacker actions it can catch.
     - How: how it is monitored.
 - The siem must have a overview section that can perform search over the different tracked metrics:
-  - The overview page follows the same template as the metric page.
+  - The overview page follows the same template as the metric page. Its active sub-section gathers those of the metrics that have one.
   - The overview must be able to link event from different entries of different metrics: like the event's user ssh connection example.
   - Entries of an ssh connection are linked by sshd PID, user and time.
 - Each section must support filters:
@@ -94,7 +95,7 @@ The siem has 2 processes: 1 read-only frontend that serves the http webpage, and
 ## Tracked metrics
 
 > [!NOTE]
-> Remember: 1 section per metric, that section has 2 sub-sections being log browsing and alert browsing.
+> Remember: 1 section per metric, that section has 3 sub-sections being log browsing, active (when the metric has one) and alert browsing.
 
 Paths are the Debian/Ubuntu defaults. Each log is read together with its rotated copies (`<file>.1`, `<file>.2.gz`...).
 
@@ -186,13 +187,33 @@ system log file: none. The siem captures the traffic itself, live, with Scapy.
 - Captured traffic is converted to flogs like the other metrics, but cannot be caught up after a restart.
 - A request proxied by nginx can be captured twice: from the client to nginx, then from nginx to the internal server.
 
+### Active
+
+The prototype listed the active connections. This sub-section brings them back, for every metric that can have them.
+
+| metric        | active sub-section | what is listed                            | source                                                       | fields                                                                                |
+| ------------- | ------------------ | ----------------------------------------- | ------------------------------------------------------------ | ------------------------------------------------------------------------------------- |
+| user activity | yes                | open sessions                             | logins without a logout in the flogs, confirmed with `/proc` | user, service, IP address (ssh only), PID, start, duration                            |
+| ssh           | yes                | logged in ssh connections                 | logins without a logout in the flogs, confirmed with `/proc` | user, client IP and port, method, PID, start, duration                                |
+| http          | no                 | -                                         | nginx only logs a request once it is over                    | -                                                                                     |
+| https         | no                 | -                                         | same as http                                                 | -                                                                                     |
+| processes     | yes                | running processes, without kernel threads | `/proc`                                                      | PID, parent PID, user, login user, command, start, duration                           |
+| packet        | yes                | open connections to the watched ports     | packet capture: connections opened and not closed yet        | protocol, client and server IP and port, start, duration, last packet, packets, bytes |
+
+- The open http and https connections are listed in the packet metric.
+- The entries are exposed as a table, with the same filter widget as the other sub-sections. The time filter applies to the start, and is empty by default so that a long-lived connection is not hidden.
+- The page shows when the list was made. It must be at most 5 seconds old while the backend runs, and the page must show a warning when it is older.
+- The backend makes the list and the frontend only reads it. The list has the same access rights as the flogs.
+- A crash or a reboot leaves logins without a logout: a session is only listed while the process with the login's PID runs and started before the login.
+- Packet: connections opened before the siem started are unknown, and the page must say so. A connection whose end was not captured stays listed, which the last packet field makes visible. A SYN that the server did not answer is not listed, so that a scan or a flood does not fill the table.
+
 ### When auditd is not enabled
 
 The siem must detect whether `auditd` is running on the machine, without relying on systemd (the bastion does not have it), and keep checking so that the pages recover without a restart. While it is not running:
 
-- processes: the log and alert pages show a warning saying that `auditd` is not enabled, and their filters and tables are disabled.
+- processes: the log and alert pages show a warning saying that `auditd` is not enabled, and their filters and tables are disabled. The active page stays enabled, as it does not need `auditd`.
 - user activity: the page shows a warning saying that only commands run through `sudo` are listed. Its filters and tables stay enabled, as the other activities come from `auth.log`.
-- overview: the page shows a warning saying that processes are not included in the search.
+- overview: the log and alert pages show a warning saying that processes are not included in the search.
 
 ### Alerts
 
@@ -265,12 +286,13 @@ Content of each alert's detail popup. The how field must show the configured thr
 ### Constraints
 
 - Packet capture requires root or `CAP_NET_RAW`. Only the backend process needs it.
+- The active sub-sections of user activity, ssh and processes only see the processes of the machine or container that the siem runs in.
 - `auth.log` and `kern.log` are written by `rsyslog`. On hosts without it, the same entries are in journald.
 - Reading `auth.log`, `kern.log` and nginx's logs requires root or the `adm` group. `audit.log` is readable by root only by default.
 - The bastion is a Docker container without systemd: there is no journald, and `auditd` normally cannot run in a container, because the kernel's audit system belongs to the host. On 2026-12-18, `sudo auditd` exited with status 1 there.
 
 > [!WARNING]
-> As long as `auditd` does not run on the bastion, its processes pages are disabled there, and commands run without `sudo` are not tracked.
+> As long as `auditd` does not run on the bastion, its processes log and alert pages are disabled there, and commands run without `sudo` are not tracked.
 
 ---
 
