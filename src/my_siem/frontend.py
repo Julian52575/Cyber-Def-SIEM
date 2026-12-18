@@ -14,7 +14,7 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI
 
-from my_siem.config import LISTEN_ADDRESS, Config, Layout
+from my_siem.config import Config, Layout
 from my_siem.web.app import create_app
 
 # Otherwise loaded by the first entry shown, which is too late: see warm_up.
@@ -117,8 +117,8 @@ def serve(
 ) -> None:
     """Raises OSError when the port is taken, or the flogs cannot be read."""
     app = create_app(layout, config.allowed_hosts, ask=_pipe() if child else None)
-    sock = socket.create_server((LISTEN_ADDRESS, config.port))
-    warm_up(app, config.allowed_hosts[0] if config.allowed_hosts else LISTEN_ADDRESS)
+    sock = socket.create_server((config.host, config.port))
+    warm_up(app, config.allowed_hosts[0] if config.allowed_hosts else config.host)
     server = _server(app)
     if account is not None:
         drop_root(account)

@@ -19,7 +19,7 @@ from typing import IO, Any
 
 from my_siem.active import Sessions
 from my_siem.clock import hour_start
-from my_siem.config import AUTO, JOURNALD, LISTEN_ADDRESS, Config, Layout, to_json
+from my_siem.config import AUTO, JOURNALD, LOCALHOST, Config, Layout, to_json
 from my_siem.detect import Detector
 from my_siem.entry import Entry
 from my_siem.flogs.files import MB, SETTLE, FlogStore, list_flogs, read_raw
@@ -529,16 +529,18 @@ class Backend:
 class Frontend:
     """Keeps the frontend process running next to the backend."""
 
-    def __init__(self, root: Path, port: int, hosts: tuple[str, ...]) -> None:
+    def __init__(
+        self, root: Path, port: int, hosts: tuple[str, ...], address: str = LOCALHOST
+    ) -> None:
         program = [sys.executable]
         if not getattr(sys, "frozen", False):
             program += ["-m", "my_siem.main"]
         self._command = [*program, "frontend", "--path", str(root), "--child"]
         self._process: subprocess.Popen[bytes] | None = None
         self._start_at = 0.0
-        self._port = port
+        self._address, self._port = address, port
         # The page refuses other hosts. A pattern is refused too, which is still an answer.
-        self._host = hosts[0] if hosts else LISTEN_ADDRESS
+        self._host = hosts[0] if hosts else address
         self._check: threading.Thread | None = None
         self._check_at = 0.0
         self._missed = 0
@@ -609,7 +611,7 @@ class Frontend:
         return found
 
     def _ask(self, process: subprocess.Popen[bytes]) -> None:
-        connection = HTTPConnection(LISTEN_ADDRESS, self._port, timeout=CHECK_FRONTEND)
+        connection = HTTPConnection(self._address, self._port, timeout=CHECK_FRONTEND)
         try:
             connection.request("GET", "/healthz", headers={"Host": self._host})
             connection.getresponse()
@@ -634,7 +636,7 @@ class Frontend:
 
 def run(layout: Layout, config: Config, gid: int | None, stop: threading.Event) -> None:
     backend = Backend(layout, config, gid)
-    frontend = Frontend(layout.root, config.port, config.allowed_hosts)
+    frontend = Frontend(layout.root, config.port, config.allowed_hosts, config.host)
     backend.start()
     try:
         while not stop.is_set():

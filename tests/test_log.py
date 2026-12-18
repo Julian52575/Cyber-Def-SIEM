@@ -6,6 +6,8 @@ import signal
 import socket
 import subprocess
 import sys
+import time
+from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
@@ -50,10 +52,12 @@ raise ValueError("boom")
     assert done.returncode == 1
 
 
-def configured(root: Path, port: int) -> Path:
+def configured(root: Path, port: int, **settings: str) -> Path:
     path = Layout(root).config
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"port": port, "packet": {"enabled": False}}))
+    path.write_text(
+        json.dumps({"port": port, "packet": {"enabled": False}, **settings})
+    )
     return root
 
 
@@ -126,6 +130,32 @@ print("done")
         str(NOW + 60),
     )
     assert (done.stdout, done.stderr) == ("done\n", "")
+
+
+def test_an_exposed_webpage_is_warned_about_and_reachable(tmp_path: Path) -> None:
+    with socket.create_server(("0.0.0.0", 0)) as free:
+        port = free.getsockname()[1]
+    root = configured(tmp_path, port, host="0.0.0.0")
+    command = [sys.executable, "-m", "my_siem.main", "--path", str(root)]
+    with subprocess.Popen(command, stderr=subprocess.PIPE, text=True) as p:
+        assert p.stderr is not None
+        lines = [p.stderr.readline(), p.stderr.readline()]
+        status, end = 0, time.monotonic() + 30
+        while not status and time.monotonic() < end:
+            # Not 127.0.0.1, which the default address answers to as well.
+            connection = HTTPConnection("127.0.0.2", port, timeout=5)
+            try:
+                connection.request("GET", "/healthz", headers={"Host": "localhost"})
+                status = connection.getresponse().status
+            except OSError:
+                time.sleep(0.1)
+            finally:
+                connection.close()
+        p.send_signal(signal.SIGTERM)
+        assert p.wait(30) == 0
+    assert lines[0] == f"[INFO] watching, webpage on http://0.0.0.0:{port}/\n"
+    assert lines[1].startswith("[WARN] the webpage has no login")
+    assert status == 200
 
 
 def test_the_backend_says_what_it_does(tmp_path: Path) -> None:

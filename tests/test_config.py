@@ -43,6 +43,7 @@ def test_the_prototype_settings_are_taken_over(tmp_path: Path) -> None:
         path.write_text(json.dumps(data))
     config, _ = load(tmp_path)
     assert config.port == 9000
+    assert config.host == "127.0.0.1"  # exposing the page is never inherited
     assert config.packet.ssh_ports == {22, 221, 222}
     assert (config.ssh.fail_threshold, config.sources.access_log) == (3, "/x.log")
 
@@ -58,6 +59,8 @@ def test_partial_sections_keep_their_other_defaults(tmp_path: Path) -> None:
     [
         "{",
         [],
+        {"host": "bastion"},
+        {"host": ""},
         {"port": "80"},
         {"port": True},
         {"port": 0},

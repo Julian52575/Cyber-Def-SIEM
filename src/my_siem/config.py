@@ -1,5 +1,6 @@
 """On-disk layout under one root, and the settings read from config/siem.json."""
 
+import ipaddress
 import json
 import logging
 from collections.abc import Callable
@@ -12,8 +13,7 @@ logger = logging.getLogger(__name__)
 DEFAULT_ROOT = Path("/etc/my_siem")
 AUTO = "auto"
 JOURNALD = "journald"
-# The webpage has no login of its own: only the proxy in front of it may reach it.
-LISTEN_ADDRESS = "127.0.0.1"
+LOCALHOST = "127.0.0.1"
 
 
 class ConfigError(Exception):
@@ -194,6 +194,9 @@ class PacketConfig:
 
 @dataclass(frozen=True)
 class Config:
+    # The webpage has no login of its own: any other address also serves it to whoever
+    # can reach the port, without the proxy's login.
+    host: str = LOCALHOST
     port: int = 8080
     # Host names the page answers to (against DNS rebinding): add the proxy's.
     allowed_hosts: tuple[str, ...] = ("localhost", "127.0.0.1")
@@ -210,11 +213,23 @@ class Config:
     packet: PacketConfig = field(default_factory=PacketConfig)
 
     def __post_init__(self) -> None:
+        try:
+            ipaddress.IPv4Address(self.host)
+        except ValueError:
+            raise ValueError(
+                f"'host' must be an IPv4 address such as {LOCALHOST} or 0.0.0.0, "
+                f"got {self.host!r}"
+            ) from None
         if not 1 <= self.port <= 65535:
             raise ValueError(f"invalid port: {self.port}")
         _positive(self, "flog_max_mb", "flog_keep_mb")
         if self.flog_keep_mb > self.flog_max_mb:
             raise ValueError("'flog_keep_mb' cannot be above 'flog_max_mb'")
+
+    @property
+    def exposed(self) -> bool:
+        """Whether other machines can open the webpage directly."""
+        return not ipaddress.IPv4Address(self.host).is_loopback
 
 
 def to_json(config: Any) -> dict[str, Any]:

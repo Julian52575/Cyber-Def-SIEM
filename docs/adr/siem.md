@@ -41,7 +41,7 @@ The siem has 2 processes: 1 read-only frontend that serves the http webpage, and
 ## Specifications
 
 - The siem must serve a webpage.
-  - The webpage must listen on `127.0.0.1` only. The prototype listened on `0.0.0.0`, which let anyone reaching its port bypass the login.
+  - The webpage must listen on `127.0.0.1` by default. Another address can be set with `host`, and the siem then warns at startup: anyone reaching the port bypasses the login.
   - Login is out of scope: the hospital page already provides it, in front of the siem.
 - The siem must be easy to use.
   - The webpage must comply with WCAG 2.2 level AA.

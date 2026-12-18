@@ -8,7 +8,7 @@ unless stated otherwise.
 
 | Requirement | Prototype | Now | Checked by |
 | ----------- | --------- | --- | ---------- |
-| Listens on `127.0.0.1` only | Configurable with `api_host` | Fixed in the code, no setting | Run as root in a container |
+| Listens on `127.0.0.1` by default | Configurable with `api_host` | `host` setting, with a warning at startup for any other address | `test_config`, `test_log` |
 | 2 processes, read-only frontend | One root process for everything | Backend writes, frontend runs as `my_siem` without capabilities | Run as root in a container |
 | WCAG 2.2 AA | Badge contrast too low in dark theme, refresh could not be paused | Fixed | axe-core on every page in both themes, `test_web` |
 | 1 section per metric, logs and alerts | Tabs per command, no user or processes | 6 metrics, 2 pages each, 1 template | `test_web` |

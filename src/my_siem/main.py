@@ -94,7 +94,13 @@ def main(argv: list[str] | None = None) -> None:
     stop = threading.Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    logger.info("watching, webpage on http://127.0.0.1:%d/", config.port)
+    logger.info("watching, webpage on http://%s:%d/", config.host, config.port)
+    if config.exposed:
+        logger.warning(
+            "the webpage has no login, and 'host' lets other machines open it: "
+            "restrict port %d with a firewall",
+            config.port,
+        )
     try:
         run(layout, config, account.pw_gid if account else None, stop)
     except (OSError, RuntimeError) as e:

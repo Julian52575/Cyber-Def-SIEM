@@ -135,8 +135,10 @@ logs you can read (most need the `adm` group), and packet capture shows as faile
    it sends to `allowed_hosts`. Other `Host` headers get `400`.
 
 > [!WARNING]
-> The webpage has no login of its own, and shows users, addresses and commands. It listens
-> on `127.0.0.1` only, which cannot be changed. Any local user of the host can still open it.
+> The webpage has no login of its own, and shows users, addresses and commands. By default
+> it listens on `127.0.0.1` only, where any local user of the host can still open it. With
+> another `host`, such as `0.0.0.0`, whoever reaches the port skips the proxy's login:
+> restrict the port with a firewall.
 
 To let someone read the flogs from a shell, add them to the `my_siem` group.
 
@@ -323,8 +325,9 @@ with an error.
 
 | Key | Default | Description |
 | --- | ------- | ----------- |
-| `port` | `8080` | Port of the webpage, on `127.0.0.1` |
-| `allowed_hosts` | `["localhost", "127.0.0.1"]` | Host names the webpage answers to (against DNS rebinding) |
+| `host` | `"127.0.0.1"` | IPv4 address the webpage listens on. `"0.0.0.0"` for every interface: see the [warning](#install-it-on-a-server) |
+| `port` | `8080` | Port of the webpage |
+| `allowed_hosts` | `["localhost", "127.0.0.1"]` | Host names and addresses the webpage answers to (against DNS rebinding). Add the one you browse to |
 | `user` | `"my_siem"` | Runs the webpage, and its group can read the flogs. Used when started as root |
 | `flog_max_mb` | `1024` | Size of a metric's flogs past which the oldest are deleted |
 | `flog_keep_mb` | `900` | Size left after that |
@@ -420,8 +423,8 @@ What changed for users and scripts:
 
 - The `ssh`, `http`, `https` and `dummy` commands, their flags, `--stdout`, `--no-log` and the
   `--api*` flags are gone. The webpage is always served.
-- The listening address cannot be changed. If `api_host` was not `127.0.0.1`, the proxy must
-  now run on the host.
+- `api_host` is now `host`. It is not taken over: the webpage listens on `127.0.0.1` until you
+  set it.
 - `/ssh`, `/ui/…` and `/admin/…` are replaced by `/api/<section>/<view>` and
   `/<section>/<view>`.
 - The admin tab is replaced by the *Siem status* page, with its [log import](#importing-logs).

@@ -122,7 +122,7 @@ immutable, so a page that refreshes only reads what was added to the current one
 - Logged text comes from attackers. Parsers are anchored on the program that wrote the line
   and read addresses from its end, so a user named `x from 8.8.8.8 port 1` cannot forge one.
 - Templates are autoescaped, and the Content-Security-Policy allows no inline script.
-- The page answers only to `allowed_hosts`, only to `GET` and `HEAD` (and `POST /import`), only on `127.0.0.1`.
+- The page answers only to `allowed_hosts`, only to `GET` and `HEAD` (and `POST /import`), only on `host` (`127.0.0.1` by default).
 - Every table keyed by an address or a connection has a maximum size.
 
 ## Adding to it
