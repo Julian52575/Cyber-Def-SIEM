@@ -13,6 +13,7 @@ import zlib
 from collections import Counter, defaultdict
 from collections.abc import Callable, Iterator
 from collections.abc import Set as AbstractSet
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -23,13 +24,21 @@ from my_siem.detect import Detector
 from my_siem.entry import Entry
 from my_siem.flogs.files import FlogStore, list_flogs, read_raw
 from my_siem.flogs.migrate import content
-from my_siem.flogs.record import ALERT, MIGRATED, POSITION, Record, at_of, dumps
+from my_siem.flogs.record import (
+    ALERT,
+    CLIENT_IP,
+    MIGRATED,
+    POSITION,
+    USER,
+    Record,
+    at_of,
+    dumps,
+)
 from my_siem.flogs.rollup import Rollup
 from my_siem.flogs.window import TIERS, Window
 from my_siem.metrics import METRICS
 from my_siem.parsers import Parsers
-from my_siem.sources.journal import Journal
-from my_siem.sources.tail import LogFile
+from my_siem.sources.source import Source
 from my_siem.state import write_json
 
 logger = logging.getLogger(__name__)
@@ -82,6 +91,24 @@ class _Hour:
         self.contents: Counter[tuple[Any, ...]] = Counter()
         self.alerts: defaultdict[tuple[str, str], list[float]] = defaultdict(list)
 
+    def add(self, line: bytes, files: AbstractSet[str]) -> None:
+        """Take a line of a flog; `files` are the generations being read again."""
+        name, position = _EVENT.search(line), _POSITION.search(line)
+        if name is None:
+            return
+        where = position[1].decode() if position else ""
+        self.positions.add((name[1].decode(), where))
+        alert = name[1].startswith(ALERT.encode())
+        read_again = where.rpartition(":")[0] in files
+        if read_again and not alert:
+            return
+        r = json.loads(line)
+        a = r["attributes"]
+        if alert and (a.get(MIGRATED) or "siem.alert.window" in a):
+            self.alerts[_who(r)].append(at_of(r))
+        elif not read_again:
+            self.contents[content(r) if a.get(MIGRATED) else _exact(r)] += 1
+
 
 def _exact(r: Record) -> tuple[Any, ...]:
     return (r["event_name"], r["timestamp"], r["body"])
@@ -89,7 +116,7 @@ def _exact(r: Record) -> tuple[Any, ...]:
 
 def _who(r: Record) -> tuple[str, str]:
     a = r["attributes"]
-    return r["event_name"], a.get("client.address") or a.get("user.name") or ""
+    return r["event_name"], a.get(CLIENT_IP) or a.get(USER) or ""
 
 
 class _Known:
@@ -112,21 +139,7 @@ class _Known:
         h = _Hour()
         for f in list_flogs(self._root, metric, hour, hour + HOUR):
             for line in read_raw(f.path):
-                name, position = _EVENT.search(line), _POSITION.search(line)
-                if name is None:
-                    continue
-                where = position[1].decode() if position else ""
-                h.positions.add((name[1].decode(), where))
-                alert = name[1].startswith(ALERT.encode())
-                read_again = where.rpartition(":")[0] in self._files
-                if read_again and not alert:
-                    continue
-                r = json.loads(line)
-                a = r["attributes"]
-                if alert and (a.get(MIGRATED) or "siem.alert.window" in a):
-                    h.alerts[_who(r)].append(at_of(r))
-                elif not read_again:
-                    h.contents[content(r) if a.get(MIGRATED) else _exact(r)] += 1
+                h.add(line, self._files)
         return h
 
     def has(self, metric: str, r: Record) -> bool:
@@ -155,12 +168,41 @@ class _Known:
         return False
 
 
+class _Sizes:
+    """What the new entries of each metric would weigh once compressed."""
+
+    def __init__(self) -> None:
+        self._packed = {m: zlib.compressobj() for m in METRICS}
+        self._sizes = dict.fromkeys(METRICS, 0)
+
+    def add(self, metric: str, line: bytes) -> None:
+        self._sizes[metric] += len(self._packed[metric].compress(line))
+
+    def grown(self) -> dict[str, int]:
+        """By metric, only those that have new entries. Ends the count."""
+        for m, z in self._packed.items():
+            self._sizes[m] += len(z.flush())
+        return {m: n for m, n in self._sizes.items() if n > 8}  # an empty zlib stream
+
+
+@dataclass
+class _Run:
+    """One estimate or import, over all of its sources."""
+
+    job: dict[str, Any]
+    parsers: Parsers
+    detector: Detector
+    sizes: _Sizes = field(default_factory=_Sizes)
+    # The (metric, day) to count again.
+    touched: set[tuple[str, int]] = field(default_factory=set)
+
+
 class Importer:
     def __init__(
         self,
         layout: Layout,
         config: Config,
-        feeds: dict[str, tuple[LogFile | Journal, str]],
+        feeds: dict[str, tuple[Source, str]],
         store: FlogStore,
         find_login: Callable[[int, str, float], Record | None],
         keep: Callable[[Entry], None],
@@ -271,99 +313,115 @@ class Importer:
         write, wanted = job["write"], job["sources"]
         job["state"] = "importing" if write else "estimating"
         parsers = Parsers(self._config, self._clock, self._find_login)
-        detector = Detector(self._config)
-        packed = {m: zlib.compressobj() for m in METRICS}
-        sizes = dict.fromkeys(METRICS, 0)
-        touched: set[tuple[str, int]] = set()
+        run = _Run(job, parsers, Detector(self._config))
         for name in SOURCES:
             # auth.log says which commands of audit.log went through sudo.
             context = name == "auth_log" and "audit_log" in wanted
-            if name not in wanted and not context:
-                continue
-            source, shown = self._feeds[name]
-            report: dict[str, Any] = {
-                "source": name,
-                "path": shown,
-                "read": 0,
-                "new": 0,
-                "bytes": 0,
-            }
-            if name in wanted:
-                job["reports"].append(report)
-            try:
-                history = source.history(job["since"], job["until"])
-                known = _Known(self._layout.flogs, history.generations)
-                for lines in history.batches():
-                    entries = [x for line in lines for x in parsers.of[name](line)]
-                    if name == "audit_log":
-                        entries += parsers.audit.flush(force=not lines)
-                    for position, entry in entries:
-                        if name not in wanted:
-                            continue
-                        for metric, r in (entry, *detector.feed(entry.record)):
-                            if not job["since"] <= at_of(r) <= job["until"]:
-                                continue
-                            report["read"] += 1
-                            r["attributes"][POSITION] = position
-                            if known.has(metric, r):
-                                continue
-                            report["new"] += 1
-                            line = dumps(r).encode() + b"\n"
-                            report["bytes"] += len(line)
-                            sizes[metric] += len(packed[metric].compress(line))
-                            if write:
-                                self._keep(Entry(metric, r))
-                                touched.add((metric, day_start(at_of(r))))
-                    yield
-                if write and name in wanted:
-                    history.done()
-            except OSError as e:
-                report["error"] = str(e)
+            if name in wanted or context:
+                yield from self._read(run, name)
         if write:
             yield  # the last batch is on disk from here
             self._store.compress_closed()
-            for metric, day in sorted(touched):
+            for metric, day in sorted(run.touched):
                 yield from self._recount(metric, day)
-        for m, z in packed.items():
-            sizes[m] += len(z.flush())
-        job["packed"] = sum(sizes[m] for m in METRICS if self._grew(m, sizes))
-        job["warnings"] = [
-            f"{METRICS[m].title} would pass its maximum size: its oldest flogs, imported "
-            "ones included, would be deleted."
-            for m in METRICS
-            if not write
-            and self._grew(m, sizes)
-            and self._store.bytes[m] + sizes[m] > self._store.max_bytes
-        ]
+        grown = run.sizes.grown()
+        job["packed"] = sum(grown.values())
+        job["warnings"] = [] if write else self._too_big(grown)
         job["state"] = "done" if write else "estimated"
         job["ended_at"] = self._clock()
         if write:
             new = sum(r["new"] for r in job["reports"])
             logger.info("import done: %d new entries", new)
 
+    def _read(self, run: _Run, name: str) -> Iterator[None]:
+        """Read one source; its entries only count when it was asked for."""
+        job, parsers = run.job, run.parsers
+        wanted = name in job["sources"]
+        source, shown = self._feeds[name]
+        report: dict[str, Any] = {
+            "source": name,
+            "path": shown,
+            "read": 0,
+            "new": 0,
+            "bytes": 0,
+        }
+        if wanted:
+            job["reports"].append(report)
+        try:
+            history = source.history(job["since"], job["until"])
+            known = _Known(self._layout.flogs, history.generations)
+            for lines in history.batches():
+                entries = [x for line in lines for x in parsers.of[name](line)]
+                if name == "audit_log":
+                    entries += parsers.audit.flush(force=not lines)
+                if wanted:
+                    for position, entry in entries:
+                        self._take(run, report, known, position, entry)
+                yield
+            if job["write"] and wanted:
+                history.done()
+        except OSError as e:
+            report["error"] = str(e)
+
+    def _take(
+        self,
+        run: _Run,
+        report: dict[str, Any],
+        known: _Known,
+        position: str,
+        entry: Entry,
+    ) -> None:
+        """Count an entry and the alerts it raises, and keep those that are new."""
+        for metric, r in (entry, *run.detector.feed(entry.record)):
+            if not run.job["since"] <= at_of(r) <= run.job["until"]:
+                continue
+            report["read"] += 1
+            r["attributes"][POSITION] = position
+            if known.has(metric, r):
+                continue
+            report["new"] += 1
+            line = dumps(r).encode() + b"\n"
+            report["bytes"] += len(line)
+            run.sizes.add(metric, line)
+            if run.job["write"]:
+                self._keep(Entry(metric, r))
+                run.touched.add((metric, day_start(at_of(r))))
+
+    def _too_big(self, grown: dict[str, int]) -> list[str]:
+        return [
+            f"{METRICS[m].title} would pass its maximum size: its oldest flogs, imported "
+            "ones included, would be deleted."
+            for m, size in grown.items()
+            if self._store.bytes[m] + size > self._store.max_bytes
+        ]
+
     def _recount(self, metric: str, day: int) -> Iterator[None]:
         """Count a day again from its flogs, rather than add to it: the counts outlive
         the flogs deleted to free space, which may just have been imported again."""
-        counts: dict[tuple[str, int], Counter[str]] = defaultdict(Counter)
+        counts: defaultdict[tuple[str, int], Counter[str]] = defaultdict(Counter)
         recent = TIERS["hour"].oldest(self._clock())
         files = list_flogs(self._layout.flogs, metric, day, add_days(day, 1))
         for i, f in enumerate(files):
             if i:
                 yield
             for line in read_raw(f.path):
-                name = _EVENT.search(line)
-                if name is None:
-                    continue
-                key = name[1].decode()
-                keys = [key, "alerts"] if key.startswith(ALERT) else [key]
-                counts["day", day].update(keys)
-                if f.hour >= recent:
-                    at = datetime.fromisoformat(json.loads(line)["timestamp"])
-                    for tier in ("hour", "minute"):
-                        start = TIERS[tier].start(at.timestamp())
-                        counts[tier, start].update(keys)
+                self._count(counts, line, day, f.hour >= recent)
         self._counts[metric].at_least(counts, self._clock())
 
     @staticmethod
-    def _grew(metric: str, sizes: dict[str, int]) -> bool:
-        return sizes[metric] > 8  # an empty zlib stream
+    def _count(
+        counts: defaultdict[tuple[str, int], Counter[str]],
+        line: bytes,
+        day: int,
+        recent: bool,
+    ) -> None:
+        name = _EVENT.search(line)
+        if name is None:
+            return
+        key = name[1].decode()
+        keys = [key, "alerts"] if key.startswith(ALERT) else [key]
+        counts["day", day].update(keys)
+        if recent:
+            at = datetime.fromisoformat(json.loads(line)["timestamp"]).timestamp()
+            for tier in ("hour", "minute"):
+                counts[tier, TIERS[tier].start(at)].update(keys)

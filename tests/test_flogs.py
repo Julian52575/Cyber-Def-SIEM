@@ -84,7 +84,8 @@ def test_an_interrupted_compression_loses_nothing(tmp_path: Path) -> None:
     assert [f.path for f in list_flogs(s.root, "ssh")] == [plain]
     s.sweep(["ssh"], NOW)
     [f] = list_flogs(s.root, "ssh")
-    assert f.compressed and len(list(read_raw(f.path))) == 1
+    assert f.compressed
+    assert len(list(read_raw(f.path))) == 1
 
 
 def test_space_is_freed_oldest_first_and_never_for_age(tmp_path: Path) -> None:
@@ -144,9 +145,11 @@ def test_search_gives_the_newest_first_by_page_across_metrics(tmp_path: Path) ->
     search = Searcher(s.root)
     query = Query(NOW - 5 * HOUR, NOW + 1)
     first = search.search(["ssh", "user"], query, limit=3)
-    assert users(first) == ["s0", "u0", "s1"] and first.more
+    assert users(first) == ["s0", "u0", "s1"]
+    assert first.more
     last = search.search(["ssh", "user"], query, skip=18, limit=3)
-    assert users(last) == ["s9", "u9"] and not last.more
+    assert users(last) == ["s9", "u9"]
+    assert not last.more
 
 
 def test_search_respects_exact_times(tmp_path: Path) -> None:

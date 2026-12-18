@@ -18,6 +18,16 @@ EVENT_ID = "siem.event.id"
 MIGRATED = "siem.migrated"
 SEVERITY = "siem.alert.severity"
 
+# Attributes most entries share.
+USER = "user.name"
+CLIENT_IP = "client.address"
+CLIENT_PORT = "client.port"
+PID = "process.pid"
+COMMAND_LINE = "process.command_line"
+# Whose rights a process has, when USER is who logged in.
+PROCESS_USER = "process.user.name"
+URL_PATH = "url.path"
+
 
 def timestamp(at: float) -> str:
     """UTC, always 27 characters, so timestamps sort as text."""

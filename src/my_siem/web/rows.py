@@ -5,7 +5,18 @@ from dataclasses import dataclass
 from typing import Any
 
 from my_siem.alerts import ALERTS, meaning
-from my_siem.flogs.record import ALERT, EVENT_ID, SEVERITY, Record
+from my_siem.flogs.record import (
+    ALERT,
+    CLIENT_IP,
+    COMMAND_LINE,
+    EVENT_ID,
+    PID,
+    PROCESS_USER,
+    SEVERITY,
+    URL_PATH,
+    USER,
+    Record,
+)
 from my_siem.metrics import METRICS
 from my_siem.web.filters import OVERVIEW
 from my_siem.web.format import fmt_at, fmt_bytes, fmt_duration
@@ -14,6 +25,7 @@ type Attributes = dict[str, Any]
 
 # Seconds since the start of what is active, when the list was made.
 DURATION = "siem.active.duration"
+IP_ADDRESS = "IP address"
 
 
 @dataclass(frozen=True)
@@ -37,7 +49,7 @@ def _address(a: Attributes, side: str = "client") -> str | None:
 
 def _target(a: Attributes) -> str | None:
     query = a.get("url.query")
-    path = a.get("url.path")
+    path = a.get(URL_PATH)
     return f"{path}?{query}" if query else path
 
 
@@ -51,7 +63,7 @@ def _rules(a: Attributes) -> str:
 
 
 def _user_detail(a: Attributes) -> str | None:
-    if command := a.get("process.command_line"):
+    if command := a.get(COMMAND_LINE):
         failed = a.get("siem.sudo.failure_text")
         return f"{command} ({failed})" if failed else str(command)
     if a.get("siem.account.change"):
@@ -63,7 +75,7 @@ def _user_detail(a: Attributes) -> str | None:
 
 
 def _ran_as(a: Attributes) -> Any:
-    return a.get("siem.sudo.target_user") or a.get("process.user.name")
+    return a.get("siem.sudo.target_user") or a.get(PROCESS_USER)
 
 
 def _packet_detail(a: Attributes) -> str | None:
@@ -92,8 +104,10 @@ def _sender(a: Attributes) -> str | None:
     return f"signal {a['siem.process.signal']} from {name} ({pid})"
 
 
-_USER = Column("User", _attr("user.name"))
-_FROM = Column("IP address", _address)
+_USER = Column("User", _attr(USER))
+_LOGIN_USER = Column("Login user", _attr(USER))
+_RIGHTS = Column("Run as", _attr(PROCESS_USER))
+_FROM = Column(IP_ADDRESS, _address)
 _HTTP = (
     _FROM,
     Column("Method", _attr("http.request.method")),
@@ -117,14 +131,14 @@ COLUMNS: dict[str, tuple[Column, ...]] = {
         _USER,
         _FROM,
         Column("Method", _attr("siem.ssh.auth.method")),
-        Column("sshd PID", _attr("process.pid")),
+        Column("sshd PID", _attr(PID)),
     ),
     "http": _HTTP,
     "https": _HTTP,
     "processes": (
-        Column("Login user", _attr("user.name")),
-        Column("Run as", _attr("process.user.name")),
-        Column("PID", _attr("process.pid")),
+        _LOGIN_USER,
+        _RIGHTS,
+        Column("PID", _attr(PID)),
         Column("Parent PID", _attr("process.parent_pid")),
         Column(
             "Program",
@@ -133,7 +147,7 @@ COLUMNS: dict[str, tuple[Column, ...]] = {
             ),
             wrap=True,
         ),
-        Column("Command", _attr("process.command_line"), wrap=True),
+        Column("Command", _attr(COMMAND_LINE), wrap=True),
         Column("Killed by", _sender),
     ),
     "packet": (
@@ -145,7 +159,7 @@ COLUMNS: dict[str, tuple[Column, ...]] = {
 }
 
 
-_PID = Column("PID", _attr("process.pid"))
+_PID = Column("PID", _attr(PID))
 _LASTS = Column("Duration", lambda a: fmt_duration(a[DURATION]))
 
 ACTIVE_COLUMNS: dict[str, tuple[Column, ...]] = {
@@ -154,15 +168,15 @@ ACTIVE_COLUMNS: dict[str, tuple[Column, ...]] = {
         _USER,
         Column("Client", _address),
         Column("Method", _attr("siem.ssh.auth.method")),
-        Column("sshd PID", _attr("process.pid")),
+        Column("sshd PID", _attr(PID)),
         _LASTS,
     ),
     "processes": (
-        Column("Login user", _attr("user.name")),
-        Column("Run as", _attr("process.user.name")),
+        _LOGIN_USER,
+        _RIGHTS,
         _PID,
         Column("Parent PID", _attr("process.parent_pid")),
-        Column("Command", _attr("process.command_line"), wrap=True),
+        Column("Command", _attr(COMMAND_LINE), wrap=True),
         _LASTS,
     ),
     "packet": (
@@ -180,7 +194,7 @@ ACTIVE_COLUMNS: dict[str, tuple[Column, ...]] = {
 def active_columns(section: str) -> list[str]:
     """The titles after the start, and before "Linked entries"."""
     if section == OVERVIEW:
-        return ["Section", "User", "IP address", "Duration", "Details"]
+        return ["Section", "User", IP_ADDRESS, "Duration", "Details"]
     return [c.title for c in ACTIVE_COLUMNS[section]]
 
 
@@ -189,8 +203,8 @@ def active_row(section: str, metric: str, r: Record) -> dict[str, Any]:
     if section == OVERVIEW:
         cells = [
             _cell(METRICS[metric].title),
-            _cell(a.get("user.name") or a.get("process.user.name")),
-            _cell(a.get("client.address")),
+            _cell(a.get(USER) or a.get(PROCESS_USER)),
+            _cell(a.get(CLIENT_IP)),
             _cell(_LASTS.text(a)),
             _cell(r["body"], wrap=True),
         ]
@@ -208,10 +222,10 @@ def active_row(section: str, metric: str, r: Record) -> dict[str, Any]:
 def columns(section: str, alerts: bool) -> list[str]:
     """The titles after the time, and before "Linked entries"."""
     if alerts:
-        own = ["Severity", "Alert", "User", "IP address", "Message"]
+        own = ["Severity", "Alert", "User", IP_ADDRESS, "Message"]
         return ["Section", *own] if section == OVERVIEW else own
     if section == OVERVIEW:
-        return ["Section", "Activity", "User", "IP address", "Details"]
+        return ["Section", "Activity", "User", IP_ADDRESS, "Details"]
     return ["Activity", *(c.title for c in COLUMNS[section])]
 
 
@@ -224,7 +238,7 @@ def row(section: str, alerts: bool, metric: str, r: Record) -> dict[str, Any]:
     a = r.get("attributes") or {}
     name = r["event_name"]
     where = [_cell(METRICS[metric].title)] if section == OVERVIEW else []
-    who = [_cell(a.get("user.name")), _cell(a.get("client.address"))]
+    who = [_cell(a.get(USER)), _cell(a.get(CLIENT_IP))]
     shown: dict[str, Any] = {
         "at": r["timestamp"],
         "time": fmt_at(r["timestamp"]),

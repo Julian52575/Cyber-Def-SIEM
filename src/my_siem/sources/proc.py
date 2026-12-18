@@ -4,7 +4,14 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
-from my_siem.flogs.record import Record, make
+from my_siem.flogs.record import (
+    COMMAND_LINE,
+    PID,
+    PROCESS_USER,
+    USER,
+    Record,
+    make,
+)
 from my_siem.sources.audit import MAX_COMMAND, UNSET, name_of
 
 PROC = Path("/proc")
@@ -68,12 +75,12 @@ class Processes:
         user = name_of(uid)
         command = raw.rstrip(b"\0 ").replace(b"\0", b" ").decode("utf-8", "replace")
         attributes = {
-            "process.pid": pid,
+            PID: pid,
             "process.parent_pid": stat.parent,
             "process.executable.name": stat.name,
-            "process.command_line": command or f"[{stat.name}]",
-            "user.name": self._login_user(folder),
-            "process.user.name": user,
+            COMMAND_LINE: command or f"[{stat.name}]",
+            USER: self._login_user(folder),
+            PROCESS_USER: user,
         }
         body = f"{user} runs {command or stat.name}"
         return make("siem.process.running", stat.started, body, attributes)

@@ -87,12 +87,12 @@ function busy(on) {
 async function ask(request, text) {
   say(text);
   busy(true);
-  try {
-    await follow(await send(request));
-  } catch (error) {
-    say(error.message, true);
-    busy(false);
-  }
+  await follow(await send(request));
+}
+
+function fail(error) {
+  say(error.message, true);
+  busy(false);
 }
 
 if (form) {
@@ -105,11 +105,17 @@ if (form) {
     event.preventDefault();
     const sources = [...form.querySelectorAll("[name=sources]:checked")].map((x) => x.value);
     const request = { sources, unit: unit.value, count: Number(count.value) };
-    ask(request, "Reading the logs to estimate…");
+    ask(request, "Reading the logs to estimate…").catch(fail);
   });
   // The button comes with the estimate: listen above it.
   job.addEventListener("click", (event) => {
-    if (event.target.id === "import-go") ask({ estimate: state().job }, "Importing…");
+    if (event.target.id === "import-go") ask({ estimate: state().job }, "Importing…").catch(fail);
   });
-  if (state().active !== undefined) follow();
+  if (state().active !== undefined) {
+    try {
+      await follow();
+    } catch (error) {
+      fail(error);
+    }
+  }
 }

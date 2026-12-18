@@ -20,7 +20,9 @@ def meaning(severity: int) -> str:
 
 
 def otel_severity(severity: int) -> int:
-    return WARN if severity <= 3 else ERROR if severity <= 8 else FATAL
+    if severity <= 3:
+        return WARN
+    return ERROR if severity <= 8 else FATAL
 
 
 def duration(seconds: float) -> str:

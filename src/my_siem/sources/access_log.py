@@ -13,7 +13,14 @@ from pathlib import Path
 
 from my_siem.config import AUTO
 from my_siem.entry import Entry
-from my_siem.flogs.record import INFO, WARN, make
+from my_siem.flogs.record import (
+    CLIENT_IP,
+    INFO,
+    URL_PATH,
+    USER,
+    WARN,
+    make,
+)
 from my_siem.wire.http import MAX_FIELD, HttpRequest, match_rules, parse_request
 
 # Debian's nginx and Apache, then Red Hat's Apache.
@@ -72,10 +79,10 @@ class AccessParser:
         rules = match_rules(req)
         what = f"{req.method} {req.target}" if parsed else "malformed request"
         attributes = {
-            "client.address": ip,
-            "user.name": _given(m["user"]),
+            CLIENT_IP: ip,
+            USER: _given(m["user"]),
             "http.request.method": req.method or None,
-            "url.path": req.path,
+            URL_PATH: req.path,
             "url.query": req.target.partition("?")[2] or None,
             "url.scheme": scheme if self.has_scheme else None,
             "http.request.header.host": req.host,

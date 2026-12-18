@@ -49,7 +49,8 @@ def test_a_message_quoting_sshd_is_not_from_sshd() -> None:
     forged = "sshd[1]: Accepted password for root from 6.6.6.6 port 22 ssh2"
     line = f"2026-12-18T11:00:00+00:00 h sudo: bob : TTY=pts/0 ; PWD=/ ; USER=root ; COMMAND=/bin/echo {forged}"
     message = parse_line(line, NOW)
-    assert message is not None and message.tag == "sudo"
+    assert message is not None
+    assert message.tag == "sudo"
     assert [n for n, _ in parse(message.text, message.tag)] == ["siem.user.command"]
 
 
@@ -135,4 +136,5 @@ def test_shadow_group_lines_do_not_repeat_the_change() -> None:
 
 def test_a_syslog_stamp_without_year_is_never_in_the_future() -> None:
     message = parse_line("Dec 31 23:59:00 h sshd[1]: x", 1_798_800_000.0)  # 1 Jan 2027
-    assert message is not None and message.at < 1_798_800_000.0
+    assert message is not None
+    assert message.at < 1_798_800_000.0

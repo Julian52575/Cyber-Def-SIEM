@@ -5,7 +5,18 @@ from collections.abc import Callable
 from dataclasses import dataclass
 
 from my_siem.entry import Entry
-from my_siem.flogs.record import EVENT_ID, INFO, WARN, Record, make
+from my_siem.flogs.record import (
+    CLIENT_IP,
+    CLIENT_PORT,
+    COMMAND_LINE,
+    EVENT_ID,
+    INFO,
+    PID,
+    USER,
+    WARN,
+    Record,
+    make,
+)
 from my_siem.sources.syslog import Message
 
 # OpenSSH >= 9.8 logs from "sshd-session" instead of "sshd".
@@ -98,17 +109,17 @@ class SshConnections:
     def learn(self, record: Record) -> None:
         """Take over a connection already in the flogs."""
         a = record["attributes"]
-        pid = a.get("process.pid")
+        pid = a.get(PID)
         if pid is None or EVENT_ID not in a:
             return
         if record["event_name"] == "siem.ssh.logout":
             self.closed(pid)
-        elif "client.address" in a:
+        elif CLIENT_IP in a:
             self._by_pid[pid] = SshConnection(
                 a[EVENT_ID],
-                a.get("user.name", ""),
-                a["client.address"],
-                a.get("client.port", 0),
+                a.get(USER, ""),
+                a[CLIENT_IP],
+                a.get(CLIENT_PORT, 0),
             )
 
 
@@ -150,10 +161,10 @@ class AuthParser:
                 f"ssh {kind.replace('_', ' ')} for {user!r} from {ip}:{port}"
                 + (f", {count} times" if count > 1 else ""),
                 {
-                    "user.name": user,
-                    "client.address": ip,
-                    "client.port": port,
-                    "process.pid": pid,
+                    USER: user,
+                    CLIENT_IP: ip,
+                    CLIENT_PORT: port,
+                    PID: pid,
                     "siem.ssh.auth.method": groups.get("method"),
                     "siem.ssh.invalid_user": bool(groups.get("invalid")) or None,
                     "siem.repeated": count if count > 1 else None,
@@ -174,10 +185,10 @@ class AuthParser:
             self.connections.session(m.pid, user, m.at) if service == "sshd" else None
         )
         attributes = {
-            "user.name": user,
-            "client.address": conn.ip if conn else None,
-            "client.port": conn.port if conn else None,
-            "process.pid": m.pid,
+            USER: user,
+            CLIENT_IP: conn.ip if conn else None,
+            CLIENT_PORT: conn.port if conn else None,
+            PID: m.pid,
             "siem.user.service": service,
             EVENT_ID: conn.event if conn else None,
         }
@@ -209,8 +220,8 @@ class AuthParser:
             return self._session(m)
         user, reason, command = head["user"], found["reason"], found["command"]
         attributes = {
-            "user.name": user,
-            "process.command_line": command,
+            USER: user,
+            COMMAND_LINE: command,
             "process.working_directory": found["pwd"],
             "siem.sudo.tty": found["tty"],
             "siem.sudo.target_user": found["target"],
@@ -242,7 +253,7 @@ class AuthParser:
             by = groups.get("by")
             body = f"{user} added to group {group}" if group else f"{user} created"
             attributes = {
-                "user.name": user,
+                USER: user,
                 "siem.account.change": "added_to_group" if group else "created",
                 "siem.account.group": group,
                 "siem.account.by": by,

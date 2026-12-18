@@ -5,7 +5,7 @@ from typing import Any
 
 from my_siem.config import Config
 from my_siem.entry import Entry
-from my_siem.flogs.record import Record, at_of
+from my_siem.flogs.record import COMMAND_LINE, USER, Record, at_of
 from my_siem.sources.access_log import AccessParser
 from my_siem.sources.audit import AuditParser
 from my_siem.sources.auth import AuthParser, SshConnections
@@ -48,9 +48,7 @@ class Parsers:
         for _, r in entries:
             if r["event_name"] == "siem.user.command":
                 a = r["attributes"]
-                self.audit.sudo_command(
-                    a["user.name"], a["process.command_line"], at_of(r)
-                )
+                self.audit.sudo_command(a[USER], a[COMMAND_LINE], at_of(r))
         return [(x.position, e) for e in entries]
 
     def _parse_access(self, x: Line) -> Parsed:

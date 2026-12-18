@@ -15,7 +15,20 @@ from typing import Any
 from my_siem.alerts import ALERTS, otel_severity
 from my_siem.config import Config
 from my_siem.entry import Entry
-from my_siem.flogs.record import ALERT, EVENT_ID, SEVERITY, Record, at_of, make
+from my_siem.flogs.record import (
+    ALERT,
+    CLIENT_IP,
+    COMMAND_LINE,
+    EVENT_ID,
+    PID,
+    PROCESS_USER,
+    SEVERITY,
+    URL_PATH,
+    USER,
+    Record,
+    at_of,
+    make,
+)
 
 # Keys (addresses, users) a detector follows before forgetting the idle ones.
 MAX_KEYS = 10_000
@@ -127,7 +140,7 @@ class Detector:
                 return self._tls(a, at)
             case "siem.alert.ssh_bruteforce":
                 # Only when past records are fed again, at startup.
-                self._bruteforced[a["client.address"]] = at
+                self._bruteforced[a[CLIENT_IP]] = at
         return []
 
     def tampered(self, path: str, what: str, at: float) -> Entry:
@@ -139,7 +152,7 @@ class Detector:
         )
 
     def _failed_login(self, name: str, a: dict[str, Any], at: float) -> list[Entry]:
-        ip, event = a["client.address"], a.get(EVENT_ID, "")
+        ip, event = a[CLIENT_IP], a.get(EVENT_ID, "")
         if name == "siem.ssh.invalid_user":
             if len(self._invalid) >= MAX_KEYS:
                 self._invalid.clear()
@@ -157,8 +170,8 @@ class Detector:
         return [self._rate("ssh_bruteforce", at, ip, self._logins, "failed ssh logins")]
 
     def _login(self, a: dict[str, Any], at: float) -> list[Entry]:
-        user, ip = a["user.name"], a["client.address"]
-        who = {"user.name": user, "client.address": ip, EVENT_ID: a.get(EVENT_ID)}
+        user, ip = a[USER], a[CLIENT_IP]
+        who = {USER: user, CLIENT_IP: ip, EVENT_ID: a.get(EVENT_ID)}
         alerts = []
         ssh = self._cfg.ssh
         if (
@@ -175,17 +188,17 @@ class Detector:
         return alerts
 
     def _request(self, a: dict[str, Any], at: float) -> list[Entry]:
-        ip, status = a["client.address"], a.get("http.response.status_code", 0)
+        ip, status = a[CLIENT_IP], a.get("http.response.status_code", 0)
         rules = a.get("siem.http.rules") or []
         alerts = []
         if rules:
             query = a.get("url.query")
-            target = a.get("url.path", "") + (f"?{query}" if query else "")
+            target = a.get(URL_PATH, "") + (f"?{query}" if query else "")
             sent = f"{a.get('http.request.method', '')} {target} ({', '.join(rules)})"
             what = {
-                "client.address": ip,
+                CLIENT_IP: ip,
                 "siem.http.rules": rules,
-                "url.path": a.get("url.path"),
+                URL_PATH: a.get(URL_PATH),
                 "url.scheme": a.get("url.scheme"),
                 "http.request.header.host": a.get("http.request.header.host"),
                 "http.response.status_code": status,
@@ -209,13 +222,13 @@ class Detector:
         return alerts
 
     def _sudo_failed(self, a: dict[str, Any], at: float) -> list[Entry]:
-        user, kind = a["user.name"], a["siem.sudo.failure"]
+        user, kind = a[USER], a["siem.sudo.failure"]
         who = {
-            "user.name": user,
-            "process.command_line": a.get("process.command_line"),
+            USER: user,
+            COMMAND_LINE: a.get(COMMAND_LINE),
         }
         if kind == "not_in_sudoers":
-            body = f"{user} is not in sudoers and tried: {a['process.command_line']}"
+            body = f"{user} is not in sudoers and tried: {a[COMMAND_LINE]}"
             return [_alert("sudo_not_in_sudoers", at, body, who)]
         alerts = []
         if kind in {"wrong_password", "not_allowed"} and self._sudo_commands.hit(
@@ -239,7 +252,7 @@ class Detector:
         target = a.get("siem.sudo.target_user")
         if target is None:
             return []  # seen by auditd, not run through sudo
-        user, command = a["user.name"], a.get("process.command_line", "")
+        user, command = a[USER], a.get(COMMAND_LINE, "")
         cwd = a.get("process.working_directory") or "/"
         # Relative names count too: `cd /var/log && sudo rm auth.log`.
         paths = [
@@ -254,7 +267,7 @@ class Detector:
             why = "ran a sensitive command"
         else:
             return []
-        who = {"user.name": user, "process.command_line": command}
+        who = {USER: user, COMMAND_LINE: command}
         body = f"{user} {why} through sudo: {command}"
         return [_alert("sudo_sensitive_command", at, body, who)]
 
@@ -262,12 +275,12 @@ class Detector:
         group = a.get("siem.account.group")
         if group is not None and group not in self._cfg.user_activity.admin_groups:
             return []
-        what = {"user.name": a["user.name"], "siem.account.group": group}
+        what = {USER: a[USER], "siem.account.group": group}
         return [_alert("account_changed", at, body, what)]
 
     def _process(self, a: dict[str, Any], at: float) -> list[Entry]:
         cfg = self._cfg.processes
-        user, command = a.get("process.user.name"), a.get("process.command_line", "")
+        user, command = a.get(PROCESS_USER), a.get(COMMAND_LINE, "")
         # By what was asked (/bin/sh) and what ran (/usr/bin/dash, behind the link).
         names = {
             posixpath.basename(a.get("process.executable.path", "")),
@@ -276,9 +289,9 @@ class Detector:
         if user not in cfg.web_users or names.isdisjoint(cfg.shells):
             return []
         what = {
-            "user.name": user,
-            "process.pid": a.get("process.pid"),
-            "process.command_line": command,
+            USER: user,
+            PID: a.get(PID),
+            COMMAND_LINE: command,
             EVENT_ID: a.get(EVENT_ID),
         }
         body = f"{user} started a shell: {command}"
@@ -287,13 +300,13 @@ class Detector:
     def _connection(self, a: dict[str, Any], at: float) -> list[Entry]:
         app = a.get("network.protocol.name", "")
         detector = self._floods.get(app)
-        ip = a["client.address"]
+        ip = a[CLIENT_IP]
         if detector is None or not detector.hit(ip, at):
             return []
         return [self._rate(f"{app}_conn_flood", at, ip, detector, f"{app} connections")]
 
     def _tls(self, a: dict[str, Any], at: float) -> list[Entry]:
-        ip = a["client.address"]
+        ip = a[CLIENT_IP]
         last = self._legacy.get(ip)
         if not a.get("siem.packet.legacy_tls") or (
             last is not None and at - last < self._cfg.packet.window
@@ -304,14 +317,14 @@ class Detector:
         self._legacy[ip] = at
         version = a.get("tls.protocol.version")
         offered = f"{str(a.get('tls.protocol.name')).upper()} {version}"
-        what = {"client.address": ip, "tls.protocol.version": version}
+        what = {CLIENT_IP: ip, "tls.protocol.version": version}
         body = f"{ip} offered at most {offered}"
         return [_alert("https_legacy_tls", at, body, what)]
 
     @staticmethod
     def _rate(name: str, at: float, ip: str, d: RateDetector, what: str) -> Entry:
         body = f"{ip} made {d.threshold} {what} within {d.window:g}s"
-        return _alert(name, at, body, {"client.address": ip, **_limits(d)})
+        return _alert(name, at, body, {CLIENT_IP: ip, **_limits(d)})
 
 
 def _limits(d: RateDetector) -> dict[str, Any]:

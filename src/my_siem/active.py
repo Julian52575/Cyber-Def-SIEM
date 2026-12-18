@@ -5,7 +5,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from my_siem.flogs.files import list_flogs, read_raw
-from my_siem.flogs.record import POSITION, Record, at_of
+from my_siem.flogs.record import PID, POSITION, Record, at_of
 from my_siem.sources.proc import Processes
 
 MAX_SESSIONS = 10_000
@@ -28,7 +28,7 @@ class Sessions:
         """Entries may come twice, or late: only the newest of a PID counts."""
         name = r["event_name"]
         metric = _OPENED.get(name) or _CLOSED.get(name)
-        pid = r["attributes"].get("process.pid")
+        pid = r["attributes"].get(PID)
         if metric is None or not pid:
             return
         key = (metric, pid)
@@ -55,10 +55,13 @@ class Sessions:
 
     def confirm(self, processes: Processes, boot: float) -> None:
         """Forget those whose process ended: a crash or a reboot logs no logout."""
-        for key, r in list(self._open.items()):
+        ended = []
+        for key, r in self._open.items():
             started = processes.started(key[1], boot)
             if started is None or started > at_of(r) + TOLERANCE:
-                del self._open[key]
+                ended.append(key)
+        for key in ended:
+            del self._open[key]
 
     def of(self, metric: str) -> list[Record]:
         return [

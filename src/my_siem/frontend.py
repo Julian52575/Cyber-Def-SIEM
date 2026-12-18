@@ -133,6 +133,7 @@ def serve(
 def _stop_with_backend(server: uvicorn.Server) -> None:
     # Until the backend, which holds the other end, is gone. Not through sys.stdin: its
     # lock, held here, would abort the interpreter when it exits on an error.
-    while os.read(0, 1024):
-        pass
+    gone = False
+    while not gone:
+        gone = not os.read(0, 1024)
     server.should_exit = True

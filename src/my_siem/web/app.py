@@ -16,6 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import DictLoader, Environment
+from starlette.datastructures import QueryParams
 
 from my_siem.alerts import ALERTS, SEVERITY_SCALE
 from my_siem.clock import local
@@ -93,6 +94,17 @@ def _templates(assets: dict[str, tuple[bytes, str]]) -> Environment:
     for name in pages:
         env.get_template(name)
     return env
+
+
+type Responses = dict[int | str, dict[str, Any]]
+
+NOT_FOUND: Responses = {404: {"description": "No such page or file"}}
+IMPORT_REFUSED: Responses = {
+    403: {"description": "Without the token of the page"},
+    409: {"description": "Another import is running, or it was not estimated"},
+    422: {"description": "A wrong source or period"},
+    503: {"description": "The backend is not running"},
+}
 
 
 class _JsonFile[T]:
@@ -270,9 +282,9 @@ class Pages:
         for m in f.metrics([m.id for m in METRICS.values() if m.has_active]):
             for r in listed.metrics.get(m, {}).get("entries", []):
                 # The same match as in the flogs, whose lines are written this way.
-                line, start = dumps(r).encode(), at_of(r)
-                if query.since <= start < query.until and all(
-                    any(x in line for x in group) for group in query.groups
+                start = at_of(r)
+                if query.since <= start < query.until and query.holds(
+                    dumps(r).encode()
                 ):
                     lasts = round(max(0.0, listed.at - start), 3)
                     attributes = {**r["attributes"], DURATION: lasts}
@@ -280,6 +292,22 @@ class Pages:
         found.sort(key=lambda x: str(x[1]["timestamp"]), reverse=True)
         skip = (f.page - 1) * PAGE
         return FoundActive(found[skip : skip + PAGE], len(found), listed.at)
+
+    def search_json(self, f: Filters) -> dict[str, Any]:
+        """The same search as the page, as JSON."""
+        if f.active:
+            active = self.search_active(f)
+            return {
+                "entries": [{"metric": m, **r} for m, r in active.rows],
+                "more": f.page * PAGE < active.total,
+                "as_of": local(active.at).isoformat() if active.at else None,
+            }
+        found = self.search(f)
+        return {
+            "entries": [{"metric": m, **r} for m, r in found.rows],
+            "more": found.more,
+            "searched_back_to": found.reached and local(found.reached).isoformat(),
+        }
 
     def _active_fragment(self, f: Filters, root: str) -> str:
         found = self.search_active(f)
@@ -532,6 +560,16 @@ def _has_view(section: str, view: str) -> bool:
     return view in VIEWS
 
 
+def _import_query(q: QueryParams) -> dict[str, Any]:
+    """The query string as the JSON body it stands for."""
+    count = q.get("count", "")
+    return {
+        **q,
+        "sources": q.getlist("sources"),
+        "count": int(count) if count.isdecimal() and len(count) < 5 else None,
+    }
+
+
 def create_app(
     layout: Layout,
     allowed_hosts: Sequence[str],
@@ -579,29 +617,22 @@ def create_app(
     def import_job() -> HTMLResponse:
         return html(pages.import_job())
 
-    @app.post("/import")
+    @app.post("/import", responses=IMPORT_REFUSED)
     def ask_import(data: dict[str, Any]) -> dict[str, str]:
         return {"id": pages.ask_import(data)}
 
     # HACK(web): a GET that starts an import, for a proxy that forwards GET only.
     # Ends when the proxy forwards POST; then drop this route and its use in import.js.
-    @app.get("/import/ask")
+    @app.get("/import/ask", responses=IMPORT_REFUSED)
     def ask_import_by_get(request: Request) -> JSONResponse:
-        q = request.query_params
-        count = q.get("count", "")
-        data = {
-            **q,
-            "sources": q.getlist("sources"),
-            "count": int(count) if count.isdecimal() and len(count) < 5 else None,
-        }
-        headers = {"Cache-Control": "no-store"}
-        return JSONResponse({"id": pages.ask_import(data)}, headers=headers)
+        job = pages.ask_import(_import_query(request.query_params))
+        return JSONResponse({"id": job}, headers={"Cache-Control": "no-store"})
 
     @app.get("/healthz")
     def healthz() -> dict[str, str]:
         return {"status": "ok"}
 
-    @app.get("/static/{name}")
+    @app.get("/static/{name}", responses=NOT_FOUND)
     def static(name: str) -> Response:
         if name not in pages.assets:
             raise HTTPException(404, "no such file")
@@ -612,33 +643,20 @@ def create_app(
         }
         return Response(data, media_type=kind, headers=headers)
 
-    @app.get("/api/{section}/{view}")
+    @app.get("/api/{section}/{view}", responses=NOT_FOUND)
     def api(request: Request, section: str, view: str) -> JSONResponse:
-        """The same search as the page, as JSON."""
         f = filters(request, section, view)
         if f.errors:
             return JSONResponse({"errors": f.errors}, 422)
         headers = {"Cache-Control": "no-store"}
-        if f.active:
-            active = pages.search_active(f)
-            data = {
-                "entries": [{"metric": m, **r} for m, r in active.rows],
-                "more": f.page * PAGE < active.total,
-                "as_of": local(active.at).isoformat() if active.at else None,
-            }
-            return JSONResponse(data, headers=headers)
-        found = pages.search(f)
-        entries = [{"metric": m, **r} for m, r in found.rows]
-        reached = found.reached and local(found.reached).isoformat()
-        data = {"entries": entries, "more": found.more, "searched_back_to": reached}
-        return JSONResponse(data, headers=headers)
+        return JSONResponse(pages.search_json(f), headers=headers)
 
-    @app.get("/{section}/{view}")
+    @app.get("/{section}/{view}", responses=NOT_FOUND)
     def section(request: Request, section: str, view: str) -> HTMLResponse:
         theme = request.cookies.get(THEME_COOKIE)
         return html(pages.page(filters(request, section, view), "../", theme))
 
-    @app.get("/{section}/{view}/fragment")
+    @app.get("/{section}/{view}/fragment", responses=NOT_FOUND)
     def fragment(request: Request, section: str, view: str) -> HTMLResponse:
         # Its links are relative to the page that shows it, not to this URL.
         root = "./" if request.query_params.get("at") == "index" else "../"

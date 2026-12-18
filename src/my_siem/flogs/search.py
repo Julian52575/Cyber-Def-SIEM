@@ -37,6 +37,10 @@ class Query:
     until: float
     groups: tuple[tuple[bytes, ...], ...] = ()
 
+    def holds(self, line: bytes) -> bool:
+        """Whether `line` has a fragment of every group, whatever its time."""
+        return all(any(x in line for x in group) for group in self.groups)
+
 
 @dataclass
 class Found:
@@ -51,6 +55,21 @@ class _Cached:
     offset: int = 0
     size: int = -1
     matches: list[Match] = field(default_factory=list)
+
+
+def _read_matches(
+    path: Path, offset: int, query: Query, need: int, low: bytes, high: bytes | None
+) -> tuple[int, list[Match]]:
+    """Where the file ends, and at least the `need` newest matches from `offset` on."""
+    found: list[Match] = []
+    for line in read_raw(path, offset):
+        at = line[_AT]
+        if at >= low and (high is None or at < high) and query.holds(line):
+            found.append((at, offset, line))
+            if len(found) > 4 * need:
+                found = heapq.nlargest(need, found)
+        offset += len(line)
+    return offset, found
 
 
 class Searcher:
@@ -110,19 +129,7 @@ class Searcher:
         if f.compressed and entry.size != size:
             entry = _Cached()  # never read, or late records were added
         if entry.size != size:
-            offset = entry.offset
-            new: list[Match] = []
-            for line in read_raw(f.path, offset):
-                at = line[_AT]
-                if (
-                    at >= low
-                    and (high is None or at < high)
-                    and all(any(x in line for x in group) for group in query.groups)
-                ):
-                    new.append((at, offset, line))
-                    if len(new) > 4 * need:
-                        new = heapq.nlargest(need, new)
-                offset += len(line)
+            offset, new = _read_matches(f.path, entry.offset, query, need, low, high)
             entry = _Cached(offset, size, heapq.nlargest(need, entry.matches + new))
         with self._lock:
             if key not in self._cache:

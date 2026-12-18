@@ -17,7 +17,7 @@
   <p class="notice">The search is wide and stopped at {{ reached }}. <a href="{{ root }}{{ f.section }}/{{ view }}?{{ older }}">Search further back</a>, or narrow the filters.</p>
   {% endif %}
   {# Focusable, so the keyboard can scroll a table wider than the screen. #}
-  <div class="table" tabindex="0" role="region" aria-label="{{ title }} table"{% if disabled %} inert{% endif %}>
+  <section class="table" tabindex="0" aria-label="{{ title }} table"{% if disabled %} inert{% endif %}>
     <table aria-describedby="results-summary">
       <thead><tr><th scope="col">{{ "Started" if view == "active" else "Time" }}</th>{% for c in columns %}<th scope="col">{{ c }}</th>{% endfor %}<th scope="col">Linked entries</th></tr></thead>
       <tbody>
@@ -35,7 +35,7 @@
         {% endfor %}
       </tbody>
     </table>
-  </div>
+  </section>
   {% if f.page > 1 or more %}
   <nav class="pages" aria-label="Pages">
     {% if f.page > 1 %}<a class="button" href="{{ root }}{{ f.section }}/{{ view }}?{{ f.url(page=(f.page - 1) | string) }}">Newer</a>{% endif %}

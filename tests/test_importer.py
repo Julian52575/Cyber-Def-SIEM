@@ -237,5 +237,6 @@ def test_journald_is_read_to_its_end(tmp_path: Any, monkeypatch: Any) -> None:
     history = JournalHistory((), 0, 10)
     assert [len(b) for b in history.batches()] == [1, 0]
     monkeypatch.setenv("FAKE_EXIT", "1")
+    batches = JournalHistory((), 0, 10).batches()
     with pytest.raises(OSError, match="exit 1"):
-        list(JournalHistory((), 0, 10).batches())
+        list(batches)

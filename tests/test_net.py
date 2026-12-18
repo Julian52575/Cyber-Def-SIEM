@@ -27,12 +27,14 @@ def test_tracks_connection_from_syn_to_fin() -> None:
     tracker = ConnTracker(frozenset({22}))
 
     opened = tracker.handle(to_server("S"), now=100.0)
-    assert opened is not None and opened.kind is ConnKind.OPENED
+    assert opened is not None
+    assert opened.kind is ConnKind.OPENED
     assert tracker.handle(to_client("SA"), now=100.1) is None
     assert tracker.handle(to_server("PA", b"SSH-2.0-OpenSSH\r\n"), now=101.0) is None
 
     closed = tracker.handle(to_client("FA"), now=130.0)
-    assert closed is not None and closed.kind is ConnKind.CLOSED
+    assert closed is not None
+    assert closed.kind is ConnKind.CLOSED
     assert closed.duration == pytest.approx(30.0)
     assert closed.conn.packets == 4
     assert not closed.reset
@@ -43,7 +45,8 @@ def test_reset_closes_connection() -> None:
     tracker = ConnTracker(frozenset({22}))
     tracker.handle(to_server("S"), now=0.0)
     closed = tracker.handle(to_client("R"), now=0.1)
-    assert closed is not None and closed.reset
+    assert closed is not None
+    assert closed.reset
 
 
 def test_ignores_other_ports_and_mid_stream_packets() -> None:

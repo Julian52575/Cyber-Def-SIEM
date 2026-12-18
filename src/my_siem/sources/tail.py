@@ -14,6 +14,8 @@ from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import IO, Any, NamedTuple
 
+from my_siem.sources.source import History, Source
+
 # A renamed file may still be written to until its program reopens its log.
 DRAIN = 60.0
 # How long a vanished or cut file may wait for its rotated copy to show up.
@@ -98,7 +100,7 @@ class _Reader:
         self._f.close()
 
 
-class LogFile:
+class LogFile(Source):
     """One system log file to follow."""
 
     def __init__(
@@ -227,13 +229,8 @@ class LogFile:
             st = self.path.stat()
         except FileNotFoundError:
             st = None
-        if st is not None and st.st_size >= cur.offset:
-            if st.st_ino == cur.inode:
-                self._suspect_since = None
-                return None
-            if generation(self.path) == cur.gen:  # saved again by an editor
-                self._release()
-                return None
+        if st is not None and self._still_followed(st, cur):
+            return None
         if self._copy_of(cur.gen) is not None:
             self._rotate(st is not None and st.st_ino == cur.inode)
             return None
@@ -250,6 +247,17 @@ class LogFile:
         self._release()
         tampered, self._tampered = self._tampered, None
         return tampered
+
+    def _still_followed(self, st: os.stat_result, cur: _Reader) -> bool:
+        if st.st_size < cur.offset:
+            return False
+        if st.st_ino == cur.inode:
+            self._suspect_since = None
+            return True
+        if generation(self.path) == cur.gen:  # saved again by an editor
+            self._release()
+            return True
+        return False
 
     def _rotate(self, copied: bool) -> None:
         cur = self._current
@@ -297,7 +305,7 @@ class LogFile:
                 reader.close()
 
 
-class FileHistory:
+class FileHistory(History):
     """What a followed file and its rotated copies hold, up to where it is followed."""
 
     def __init__(self, path: Path, followed: dict[str, int], since: float) -> None:

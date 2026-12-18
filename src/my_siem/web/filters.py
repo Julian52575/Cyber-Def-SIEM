@@ -9,7 +9,14 @@ from urllib.parse import urlencode
 
 from my_siem.alerts import ALERTS
 from my_siem.clock import TZ, local
-from my_siem.flogs.record import ALERT, EVENT_ID, fragment
+from my_siem.flogs.record import (
+    ALERT,
+    CLIENT_IP,
+    EVENT_ID,
+    PROCESS_USER,
+    USER,
+    fragment,
+)
 from my_siem.flogs.search import Query
 from my_siem.flogs.window import Window
 from my_siem.metrics import METRICS
@@ -78,7 +85,7 @@ class Filters:
     def active(self) -> bool:
         return self.view == "active"
 
-    def _check(self) -> None:
+    def _check_times(self) -> None:
         v = self.values
         times = {}
         for name in ("from", "to"):
@@ -91,6 +98,10 @@ class Filters:
                     )
         if len(times) == 2 and times["from"] >= times["to"]:
             self.errors["to"] = "The end must be after the start."
+
+    def _check(self) -> None:
+        self._check_times()
+        v = self.values
         if v["ip"] and not v["ip"].endswith("*"):
             try:
                 v["ip"] = str(ipaddress.ip_address(v["ip"]))
@@ -161,8 +172,8 @@ class Filters:
         # Everything active is of one kind per metric.
         groups = [] if self.active else [self._names()]
         for value, keys in (
-            (v["user"], ("user.name", "process.user.name")),
-            (v["ip"], ("client.address", "server.address")),
+            (v["user"], (USER, PROCESS_USER)),
+            (v["ip"], (CLIENT_IP, "server.address")),
             (v["event"], (EVENT_ID,)),
         ):
             if value:

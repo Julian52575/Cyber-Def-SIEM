@@ -3,7 +3,7 @@
 import re
 
 from my_siem.entry import Entry
-from my_siem.flogs.record import WARN, make
+from my_siem.flogs.record import PID, WARN, make
 from my_siem.sources.syslog import Message
 
 # Also matches "Memory cgroup out of memory", the limit of a container.
@@ -15,7 +15,7 @@ def parse_kernel(m: Message) -> list[Entry]:
     if found is None:
         return []
     pid, name = int(found[1]), found[2]
-    attributes = {"process.pid": pid, "process.executable.name": name}
+    attributes = {PID: pid, "process.executable.name": name}
     body = f"the kernel killed {name} ({pid}): out of memory"
     record = make("siem.process.oom_killed", m.at, body, attributes, WARN)
     return [Entry("processes", record)]

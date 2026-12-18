@@ -12,7 +12,14 @@ from functools import lru_cache
 from pathlib import Path
 
 from my_siem.entry import Entry
-from my_siem.flogs.record import EVENT_ID, make
+from my_siem.flogs.record import (
+    COMMAND_LINE,
+    EVENT_ID,
+    PID,
+    PROCESS_USER,
+    USER,
+    make,
+)
 
 _HEADER = re.compile(
     r"^(?:node=\S+ )?type=(?P<type>\S+) msg=audit\((?P<at>\d+\.\d+):(?P<serial>\d+)\): ?"
@@ -153,14 +160,14 @@ class AuditParser:
         login, user = _user(syscall, "auid"), _user(syscall, "uid")
         cwd = event.records.get("CWD", {}).get("cwd")
         attributes = {
-            "process.pid": int(syscall.get("pid", 0)),
+            PID: int(syscall.get("pid", 0)),
             "process.parent_pid": int(syscall.get("ppid", 0)),
             "process.executable.path": exe,
-            "process.command_line": command,
+            COMMAND_LINE: command,
             "process.working_directory": decode(cwd) if cwd else None,
             # Who logged in, and whose rights the process has.
-            "user.name": login,
-            "process.user.name": user,
+            USER: login,
+            PROCESS_USER: user,
             EVENT_ID: f"audit-{int(event.at)}-{event.serial}",
         }
         body = f"{user} started {command or exe}"
@@ -193,10 +200,10 @@ class AuditParser:
             signal = int(syscall.get("a2", "0"), 16)
         user = _user(syscall, "uid")
         attributes = {
-            "process.pid": pid,
+            PID: pid,
             "process.executable.name": name,
-            "user.name": _user(syscall, "auid"),
-            "process.user.name": user,
+            USER: _user(syscall, "auid"),
+            PROCESS_USER: user,
             "siem.process.signal": signal,
             "siem.process.sender.pid": int(syscall.get("pid", 0)),
             "siem.process.sender.name": sender,

@@ -24,7 +24,15 @@ from my_siem.detect import Detector
 from my_siem.entry import Entry
 from my_siem.flogs.files import MB, SETTLE, FlogStore, list_flogs, read_raw
 from my_siem.flogs.migrate import Claims, migrate
-from my_siem.flogs.record import ALERT, POSITION, Record, at_of, fragment
+from my_siem.flogs.record import (
+    ALERT,
+    PID,
+    POSITION,
+    USER,
+    Record,
+    at_of,
+    fragment,
+)
 from my_siem.flogs.search import Query, Searcher
 from my_siem.importer import Importer
 from my_siem.metrics import METRICS
@@ -34,6 +42,7 @@ from my_siem.sources.audit import AuditdWatch
 from my_siem.sources.journal import AUTH, KERNEL, Journal
 from my_siem.sources.packets import Capture
 from my_siem.sources.proc import PROC, Processes
+from my_siem.sources.source import Source
 from my_siem.sources.tail import LogFile
 from my_siem.state import ActiveFile, State, write_json
 from my_siem.version import VERSION
@@ -66,7 +75,7 @@ _EVENT = re.compile(rb'"event_name":"([^"]+)"')
 @dataclass
 class _Feed:
     name: str
-    source: LogFile | Journal
+    source: Source
     parse: Callable[[Any], Parsed]
     path: str
 
@@ -83,7 +92,7 @@ def _source(
     matches: tuple[str, ...],
     saved: Any,
     clock: Callable[[], float],
-) -> LogFile | Journal:
+) -> Source:
     if setting == JOURNALD or (
         setting == AUTO and not default.exists() and _journald_available()
     ):
@@ -220,20 +229,23 @@ class Backend:
         return False
 
     def _written_since_save(self) -> set[tuple[str, str]]:
-        seen = set()
+        seen: set[tuple[str, str]] = set()
         since = self.state.saved_at - SAVE_MARGIN
         for metric in METRICS:
             for f in list_flogs(self.layout.flogs, metric):
-                if f.path.stat().st_mtime < since:
-                    continue
-                for line in read_raw(f.path):
-                    position, name = _POSITION.search(line), _EVENT.search(line)
-                    if position is None or name is None:
-                        continue
-                    where = position[1].decode()
-                    if where.startswith("journal:") or not self._read_before(where):
-                        seen.add((name[1].decode(), where))
+                if f.path.stat().st_mtime >= since:
+                    seen.update(self._not_counted(f.path))
         return seen
+
+    def _not_counted(self, path: Path) -> Iterator[tuple[str, str]]:
+        """Name and position of the entries of a flog the saved state does not count."""
+        for line in read_raw(path):
+            position, name = _POSITION.search(line), _EVENT.search(line)
+            if position is None or name is None:
+                continue
+            where = position[1].decode()
+            if where.startswith("journal:") or not self._read_before(where):
+                yield name[1].decode(), where
 
     def _warm_up(self) -> None:
         """Bring the detectors and ssh connections back to where the last run left them."""
@@ -278,8 +290,8 @@ class Backend:
         """The login a session entry belongs to, when it is older than what is in memory."""
         groups = (
             (fragment("event_name", "siem.ssh.login_success"),),
-            (fragment("process.pid", pid) + b",", fragment("process.pid", pid) + b"}"),
-            (fragment("user.name", user),),
+            (fragment(PID, pid) + b",", fragment(PID, pid) + b"}"),
+            (fragment(USER, user),),
         )
         query = Query(at - LOGIN_SEARCH, at + 1, groups)
         rows = self._searcher.search(["ssh"], query, limit=1).rows
@@ -299,19 +311,20 @@ class Backend:
             self._take(Entry("packet", record), None)
         more |= len(packets) == BATCH
         if self._migration is not None:
-            more |= self._migrate(self._migration)
+            self._migrate(self._migration)
+            more = True
         else:
             more |= self._read_feeds()
         self._flush()
         self._periodic(more)
         return more
 
-    def _migrate(self, batches: Iterator[list[tuple[str, Entry]]]) -> bool:
+    def _migrate(self, batches: Iterator[list[tuple[str, Entry]]]) -> None:
         migration = self.state.migration
         batch = next(batches, None)
         if batch is None:
             self._migration = self._own = None
-            return True  # the sources were waiting for it
+            return  # the sources were waiting for it
         for position, entry in batch:
             metric, r = entry
             if (
@@ -323,19 +336,22 @@ class Backend:
             r["attributes"][POSITION] = position
             migration["until"] = max(migration.get("until", 0.0), at_of(r))
             self._keep(entry)
-        return True
+
+    def _read_feed(self, feed: _Feed) -> bool:
+        """Whether there is more to read from it right now."""
+        lines = feed.source.read(BATCH)
+        for line in lines:
+            for position, entry in feed.parse(line):
+                self._take_from(feed.source, position, entry)
+        if feed.name == "audit_log":
+            for position, entry in self._audit.flush():
+                self._take_from(feed.source, position, entry)
+        self._dirty |= bool(lines)
+        return len(lines) == BATCH
 
     def _read_feeds(self) -> bool:
         for feed in self._feeds:
-            lines = feed.source.read(BATCH)
-            for line in lines:
-                for position, entry in feed.parse(line):
-                    self._take_from(feed.source, position, entry)
-            if feed.name == "audit_log":
-                for position, entry in self._audit.flush():
-                    self._take_from(feed.source, position, entry)
-            self._dirty |= bool(lines)
-            if len(lines) == BATCH:
+            if self._read_feed(feed):
                 return True  # in order: catch up with this one before the next
             tampered = feed.source.check()
             if tampered is not None:
@@ -348,9 +364,7 @@ class Backend:
             self._next_save = self._next_active = 0.0
         return False
 
-    def _take_from(
-        self, source: LogFile | Journal, position: str, entry: Entry
-    ) -> None:
+    def _take_from(self, source: Source, position: str, entry: Entry) -> None:
         at = at_of(entry.record)
         if source.skip_until is not None and at <= source.skip_until:
             return

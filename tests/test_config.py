@@ -27,7 +27,8 @@ def load(root: Path, data: object | None = None) -> tuple[Config, list[str]]:
 
 def test_a_missing_config_is_written_then_read_back(tmp_path: Path) -> None:
     config, warnings = load(tmp_path)
-    assert config == Config() and "created" in warnings[0]
+    assert config == Config()
+    assert "created" in warnings[0]
     assert load(tmp_path) == (config, [])
 
 

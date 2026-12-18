@@ -56,8 +56,10 @@ def test_a_hello_split_across_segments_is_reassembled() -> None:
     assert assembler.feed(KEY, record[3:100]) is None
     seen = assembler.feed(KEY, record[100:])
 
-    assert seen is not None and seen.kind is Opening.HELLO
-    assert seen.hello is not None and seen.hello.server_name == "example.org"
+    assert seen is not None
+    assert seen.kind is Opening.HELLO
+    assert seen.hello is not None
+    assert seen.hello.server_name == "example.org"
     assert assembler.pending == {}
     # Later bytes of the same connection are application data, not a new hello.
     assert assembler.feed(KEY, record) is None
@@ -72,4 +74,5 @@ def test_a_hello_split_across_segments_is_reassembled() -> None:
 )
 def test_non_tls_openings_are_told_apart(payload: bytes, kind: Opening) -> None:
     seen = HelloAssembler().feed(KEY, payload)
-    assert seen is not None and seen.kind is kind
+    assert seen is not None
+    assert seen.kind is kind

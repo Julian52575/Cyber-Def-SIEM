@@ -46,7 +46,8 @@ raise ValueError("boom")
     assert all(x.startswith(("[INFO] ", "[WARN] ", "[ERROR] ")) for x in lines)
     assert "[ERROR] ValueError: boom" in lines
     assert "[ERROR] ZeroDivisionError: division by zero" in lines
-    assert "hidden" not in done.stderr and done.returncode == 1
+    assert "hidden" not in done.stderr
+    assert done.returncode == 1
 
 
 def configured(root: Path, port: int) -> Path:

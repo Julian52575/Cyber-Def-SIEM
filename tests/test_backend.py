@@ -61,7 +61,8 @@ def test_http_and_https_are_told_apart_by_the_scheme(siem: Siem) -> None:
         access(NOW, tail=""),
     )
     backend = siem.start()
-    assert len(siem.flogs("http")) == 2 and len(siem.flogs("https")) == 1
+    assert len(siem.flogs("http")) == 2
+    assert len(siem.flogs("https")) == 1
     assert backend.status()["access_log_scheme"] is False
 
 

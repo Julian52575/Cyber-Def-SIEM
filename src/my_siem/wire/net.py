@@ -12,6 +12,8 @@ from scapy.layers.inet import IP, TCP
 from scapy.layers.inet6 import IPv6
 from scapy.packet import Packet
 
+from my_siem.flogs.record import CLIENT_IP, CLIENT_PORT
+
 _SYN = 0x02
 _ACK = 0x10
 _FIN = 0x01
@@ -123,8 +125,8 @@ def ip_of(pkt: Packet) -> Any:
 
 def conn_attributes(c: Connection) -> dict[str, Any]:
     return {
-        "client.address": c.client_ip,
-        "client.port": c.client_port,
+        CLIENT_IP: c.client_ip,
+        CLIENT_PORT: c.client_port,
         "server.address": c.server_ip,
         "server.port": c.server_port,
         "network.transport": "tcp",

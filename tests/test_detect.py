@@ -15,7 +15,8 @@ def feed(d: Detector, name: str, at: float = T, **a: Any) -> list[str]:
     found = d.feed(make(name, at, "", attributes))
     for metric, r in found:
         kind = ALERTS[r["event_name"].removeprefix("siem.alert.")]
-        assert metric == kind.metric and r["attributes"][SEVERITY] == kind.severity
+        assert metric == kind.metric
+        assert r["attributes"][SEVERITY] == kind.severity
     return [r["event_name"].removeprefix("siem.alert.") for _, r in found]
 
 
@@ -202,7 +203,8 @@ def test_connection_floods_and_legacy_tls() -> None:
         return [x for _ in range(n) for x in feed(d, "siem.packet.opened", T, **a)]
 
     assert opened("ssh", 20) == ["ssh_conn_flood"]
-    assert opened("https", 99) == [] and opened("https", 1) == ["https_conn_flood"]
+    assert opened("https", 99) == []
+    assert opened("https", 1) == ["https_conn_flood"]
     assert opened("http", 500) == []
     hello = {"client__address": "10.0.0.5", "siem__packet__legacy_tls": True}
     raised = [feed(d, "siem.packet.tls_hello", T + t, **hello) for t in (0, 30, 61)]

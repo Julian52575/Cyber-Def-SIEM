@@ -9,6 +9,7 @@ import time
 from collections.abc import Iterator, Sequence
 from typing import Any, NamedTuple
 
+from my_siem.sources.source import History, Source
 from my_siem.sources.syslog import Message
 
 # The facilities rsyslog files in auth.log (auth, authpriv), and what it files in kern.log.
@@ -44,7 +45,7 @@ def parse_entry(line: str) -> Entry | None:
     return Entry(message, f"journal:{digest}", cursor)
 
 
-class Journal:
+class Journal(Source):
     def __init__(
         self, matches: Sequence[str], saved: dict[str, Any] | None = None
     ) -> None:
@@ -119,9 +120,7 @@ class Journal:
             self._process.wait()
 
 
-class JournalHistory:
-    generations = frozenset({"journal"})
-
+class JournalHistory(History):
     def __init__(self, matches: Sequence[str], since: float, until: float) -> None:
         self._command = [
             "journalctl",
@@ -130,6 +129,10 @@ class JournalHistory:
             f"--until=@{int(until)}",
             *matches,
         ]
+
+    @property
+    def generations(self) -> frozenset[str]:
+        return frozenset({"journal"})
 
     def batches(self) -> Iterator[list[Entry]]:
         """Oldest first, ending with an empty one."""
@@ -156,4 +159,4 @@ class JournalHistory:
             raise OSError(f"journalctl stopped (exit {process.returncode})")
 
     def done(self) -> None:
-        pass
+        """Nothing to remember: journald has no rotated copies to put back."""

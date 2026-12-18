@@ -12,7 +12,14 @@ from scapy.packet import Packet
 from scapy.sendrecv import AsyncSniffer
 
 from my_siem.config import PacketConfig
-from my_siem.flogs.record import INFO, WARN, Record, make, timestamp
+from my_siem.flogs.record import (
+    INFO,
+    URL_PATH,
+    WARN,
+    Record,
+    make,
+    timestamp,
+)
 from my_siem.wire.http import parse_request, parse_response
 from my_siem.wire.net import (
     Connection,
@@ -76,7 +83,7 @@ class PacketReader:
     def active(self) -> list[Record]:
         """The open connections. Called from another thread than `read`, hence the copy."""
         records = []
-        for c in list(self._tracker.flows.values()):
+        for c in self._tracker.flows.copy().values():
             if not c.answered:
                 continue
             attributes = self._attributes(c) | {
@@ -103,7 +110,7 @@ class PacketReader:
             c = Connection(ip.src, tcp.sport, ip.dst, tcp.dport, now)
             attributes = self._attributes(c) | {
                 "http.request.method": req.method,
-                "url.path": req.path,
+                URL_PATH: req.path,
                 "url.query": req.target.partition("?")[2] or None,
                 "http.request.header.host": req.host,
                 "user_agent.original": req.user_agent,

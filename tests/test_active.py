@@ -109,7 +109,8 @@ def test_running_processes(siem: Siem) -> None:
     assert (a["process.pid"], a["process.parent_pid"]) == (10, 1)
     assert a["process.command_line"] == "python3 -m  app"
     assert (a["user.name"], a["process.user.name"]) == ("root", "root")
-    assert b["process.command_line"] == "[bare]" and "user.name" not in b
+    assert b["process.command_line"] == "[bare]"
+    assert "user.name" not in b
 
 
 def test_processes_are_active_without_auditd(
@@ -120,8 +121,10 @@ def test_processes_are_active_without_auditd(
     siem.start()
     html = page(siem).get("/processes/active").text
     [row] = rows(html)
-    assert "nginx -g x" in row and "5s" in row
-    assert "<fieldset>" in html and "auditd" not in html
+    assert "nginx -g x" in row
+    assert "5s" in row
+    assert "<fieldset>" in html
+    assert "auditd" not in html
 
 
 # --- packets ---------------------------------------------------------------------
@@ -196,7 +199,8 @@ def test_active_entries_are_filtered(siem: Siem) -> None:
     assert 'role="alert"' in c.get("/ssh/active?ip=nope").text
     data = c.get("/api/ssh/active?user=bob").json()
     assert data["entries"][0]["attributes"]["siem.active.duration"] == 5 * 86400
-    assert data["as_of"] == "2026-12-18T12:00:00+01:00" and not data["more"]
+    assert data["as_of"] == "2026-12-18T12:00:00+01:00"
+    assert not data["more"]
 
 
 def test_the_overview_gathers_and_links_what_is_active(siem: Siem) -> None:

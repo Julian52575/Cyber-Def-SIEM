@@ -267,40 +267,54 @@ def from_json[C](
     return type(default)(**{**known, **values})
 
 
-# Prototype setting (file, key) -> where it lives now.
-_PROTOTYPE_KEYS = {
-    ("config.json", "api_port"): ("port",),
-    ("config.json", "api_allowed_hosts"): ("allowed_hosts",),
-    ("ssh/config.json", "auth_log"): ("sources", "auth_log"),
-    ("ssh/config.json", "fail_threshold"): ("ssh", "fail_threshold"),
-    ("ssh/config.json", "window"): ("ssh", "window"),
-    ("ssh/config.json", "ports"): ("packet", "ssh_ports"),
-    ("ssh/config.json", "interface"): ("packet", "interface"),
-    ("ssh/config.json", "conn_threshold"): ("packet", "ssh_conn_threshold"),
-    ("http/config.json", "access_log"): ("sources", "access_log"),
-    ("http/config.json", "request_threshold"): ("http", "request_threshold"),
-    ("http/config.json", "error_threshold"): ("http", "error_threshold"),
-    ("http/config.json", "window"): ("http", "window"),
-    ("http/config.json", "ports"): ("packet", "http_ports"),
-    ("https/config.json", "ports"): ("packet", "https_ports"),
-    ("https/config.json", "conn_threshold"): ("packet", "https_conn_threshold"),
-    ("https/config.json", "window"): ("packet", "window"),
+# Prototype file -> setting -> where it lives now.
+_PROTOTYPE_KEYS: dict[str, dict[str, tuple[str, ...]]] = {
+    "config.json": {
+        "api_port": ("port",),
+        "api_allowed_hosts": ("allowed_hosts",),
+    },
+    "ssh/config.json": {
+        "auth_log": ("sources", "auth_log"),
+        "fail_threshold": ("ssh", "fail_threshold"),
+        "window": ("ssh", "window"),
+        "ports": ("packet", "ssh_ports"),
+        "interface": ("packet", "interface"),
+        "conn_threshold": ("packet", "ssh_conn_threshold"),
+    },
+    "http/config.json": {
+        "access_log": ("sources", "access_log"),
+        "request_threshold": ("http", "request_threshold"),
+        "error_threshold": ("http", "error_threshold"),
+        "window": ("http", "window"),
+        "ports": ("packet", "http_ports"),
+    },
+    "https/config.json": {
+        "ports": ("packet", "https_ports"),
+        "conn_threshold": ("packet", "https_conn_threshold"),
+        "window": ("packet", "window"),
+    },
 }
+
+
+def _prototype_file(path: Path) -> dict[str, Any]:
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return old if isinstance(old, dict) else {}
 
 
 def prototype_settings(folder: Path) -> dict[str, Any]:
     """The prototype's settings that still exist, under their new names."""
     data: dict[str, Any] = {}
-    for (name, key), target in _PROTOTYPE_KEYS.items():
-        try:
-            old = json.loads((folder / name).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if isinstance(old, dict) and old.get(key) is not None:
-            section = data
-            for part in target[:-1]:
-                section = section.setdefault(part, {})
-            section[target[-1]] = old[key]
+    for name, keys in _PROTOTYPE_KEYS.items():
+        old = _prototype_file(folder / name)
+        for key, target in keys.items():
+            if old.get(key) is not None:
+                section = data
+                for part in target[:-1]:
+                    section = section.setdefault(part, {})
+                section[target[-1]] = old[key]
     return data
 
 

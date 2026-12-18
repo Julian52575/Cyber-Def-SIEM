@@ -107,7 +107,7 @@
     </select>
   </label>
   <button type="button" id="live-toggle">Pause refresh</button>
-  <span id="live-status" class="muted" role="status"></span>
+  <output id="live-status" class="muted"></output>
 </p>
 {% endif %}
 <div id="results"{% if live %} data-fragment="{{ fragment_url }}{{ "&at=index" if root == "./" }}"{% endif %}>
@@ -116,7 +116,7 @@
 
 {# Outside the refreshed part, and opened by popovertarget: no script, and Escape closes it. #}
 {% for a, how in details %}
-<div id="alert-{{ a.name }}" class="details" popover role="dialog" aria-labelledby="alert-{{ a.name }}-title">
+<dialog id="alert-{{ a.name }}" class="details" popover aria-labelledby="alert-{{ a.name }}-title">
   <h2 id="alert-{{ a.name }}-title">{{ a.name }}</h2>
   <dl>
     <dt>Severity</dt>
@@ -136,6 +136,6 @@
     <dt>How</dt><dd>{{ how }}</dd>
   </dl>
   <button type="button" popovertarget="alert-{{ a.name }}" popovertargetaction="hide" autofocus>Close</button>
-</div>
+</dialog>
 {% endfor %}
 {% endblock %}

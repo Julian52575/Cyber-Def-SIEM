@@ -86,7 +86,8 @@ def test_wrong_filters_are_explained_next_to_the_field(siem: Siem) -> None:
     c = client(siem)
     html = c.get("/ssh/logs?ip=nope&from=x").text
     assert 'role="alert"' in html
-    assert 'name="ip" value="nope"' in html and 'aria-describedby="ip-error"' in html
+    assert 'name="ip" value="nope"' in html
+    assert 'aria-describedby="ip-error"' in html
     assert c.get("/api/ssh/logs?ip=nope").status_code == 422
 
 
@@ -140,10 +141,13 @@ def test_without_auditd_processes_are_disabled_then_recover(
     for view in ("logs", "alerts"):
         html = c.get(f"/processes/{view}").text
         assert "auditd is not enabled" in html
-        assert "<fieldset disabled>" in html and " inert>" in html
+        assert "<fieldset disabled>" in html
+        assert " inert>" in html
     user, overview = c.get("/user/logs").text, c.get("/overview/logs").text
-    assert "only commands run through sudo" in user and "<fieldset>" in user
-    assert "processes are not included" in overview and "<fieldset>" in overview
+    assert "only commands run through sudo" in user
+    assert "<fieldset>" in user
+    assert "processes are not included" in overview
+    assert "<fieldset>" in overview
 
     monkeypatch.setattr(AuditdWatch, "running", lambda _: True)
     siem.clock.now += 11
@@ -156,7 +160,8 @@ def test_what_is_logged_is_escaped(siem: Siem) -> None:
     c = client(siem)
     for page in ("/http/logs", "/http/alerts", "/overview/logs"):
         r = c.get(page)
-        assert "<script>alert" not in r.text and "<b>x" not in r.text
+        assert "<script>alert" not in r.text
+        assert "<b>x" not in r.text
         assert "script-src 'self'" in r.headers["content-security-policy"]
 
 
@@ -193,8 +198,10 @@ def test_pages_lead_to_older_entries(siem: Siem) -> None:
     siem.append("access.log", *[access(NOW + i / 10, f"/{i}") for i in range(150)])
     c = client(siem)
     first, second = c.get("/http/logs").text, c.get("/http/logs?page=2").text
-    assert len(rows(first)) == 100 and len(rows(second)) == 50
-    assert ">Older</a>" in first and ">Older</a>" not in second
+    assert len(rows(first)) == 100
+    assert len(rows(second)) == 50
+    assert ">Older</a>" in first
+    assert ">Older</a>" not in second
 
 
 def test_the_chart_counts_entries(siem: Siem) -> None:
@@ -206,9 +213,11 @@ def test_the_chart_counts_entries(siem: Siem) -> None:
 
 def test_a_period_is_the_default_and_exact_times_replace_it() -> None:
     f = Filters.read("ssh", "logs", {"period": "bogus"}, NOW)
-    assert f.window is not None and f.describe() == "Last 24 hours"
+    assert f.window is not None
+    assert f.describe() == "Last 24 hours"
     f = Filters.read("ssh", "logs", {"from": "2026-12-18T12:00"}, NOW)
-    assert f.window is None and f.query().since == NOW
+    assert f.window is None
+    assert f.query().since == NOW
 
 
 # --- contrast (WCAG 2.2, 1.4.3 and 1.4.11) ---------------------------------------
@@ -318,7 +327,8 @@ def test_an_import_needs_the_token_of_the_page(siem: Siem) -> None:
     assert c.get("/import/ask", params=good).status_code == 403  # type: ignore[arg-type]
     for wrong in ({"count": 0}, {"count": "1"}, {"sources": ["x"]}, {"unit": "year"}):
         r = c.post("/import", json={**good, **wrong, "token": token})
-        assert r.status_code == 422 and r.json()["detail"], wrong
+        assert r.status_code == 422, wrong
+        assert r.json()["detail"], wrong
     r = c.post("/import", json={"token": token, "estimate": "0" * 16})
     assert r.status_code == 409
     assert c.put("/import", json=good).status_code == 405
@@ -328,7 +338,8 @@ def test_an_import_needs_the_token_of_the_page(siem: Siem) -> None:
 
 def test_a_page_without_backend_offers_no_import(siem: Siem) -> None:
     html = client(siem).get("/status").text
-    assert "Not available" in html and 'id="import-form"' not in html
+    assert "Not available" in html
+    assert 'id="import-form"' not in html
 
 
 def test_the_logo_is_the_icon(siem: Siem) -> None:

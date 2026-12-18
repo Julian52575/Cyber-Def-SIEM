@@ -134,5 +134,6 @@ def test_a_long_stop_is_not_an_erasure(log: Path, clock: Clock) -> None:
 
 def test_a_log_that_never_existed_is_no_alert(log: Path, clock: Clock) -> None:
     f = LogFile(log, clock=clock)
-    assert read(f) == [] and settle(f, clock) is None
+    assert read(f) == []
+    assert settle(f, clock) is None
     assert f.status()[0] == "failed"
