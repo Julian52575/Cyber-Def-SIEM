@@ -146,9 +146,9 @@ Active connections are not logged, only sampled: their chart stays live whatever
 window, sampled by the server on every 5 s of the clock (:00, :05, ...) and kept for 10
 minutes, so it survives reloads but not restarts.
 
-The server listens on all interfaces by default. It exposes users and addresses, so use
-`--api-host 127.0.0.1` to keep it local. To reach it from another machine, add the name or
-address you browse to to `api_allowed_hosts`; other `Host` headers get `400`.
+The server listens on `127.0.0.1` by default. It has no login and exposes users and
+addresses, so keep it local and put it behind a proxy that handles authentication. Add the
+host name the proxy sends to `api_allowed_hosts`; other `Host` headers get `400`.
 
 All time is cut in Paris time (`Europe/Paris`), whatever the host's time zone: log file
 hours, count buckets (a day starts at Paris midnight, so it lasts 23 or 25 hours on DST
