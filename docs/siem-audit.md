@@ -19,7 +19,7 @@ unless stated otherwise.
 | Own copy of the system logs | auth.log only; others by hand from the admin tab | auth, access, audit and kernel logs | `test_auth`, `test_audit`, `test_backend` |
 | Folders by date, `.flog.jsonl[.gz]` | One folder, `.jsonl` | Done | `test_flogs` |
 | Deleted for space only, 1024 to 900 MB | Deleted after 100 days | Done, per metric | `test_flogs` |
-| Migration of the prototype's logs | – | Once, originals untouched, no duplicate with the system logs | `test_backend`, on synthetic logs |
+| Migration of the prototype's logs | – | Once, originals untouched, no duplicate with the system logs | `test_backend`, and three weeks of the prototype's real logs with the real `auth.log` |
 | Catch-up after a restart, without duplicates | ssh only | Every system log, rotated copies included, also after a crash | `test_tail`, `test_backend` |
 | Mode `0640`, one writer | `0640`, files of root's group | `0640`, group `my_siem`, a lock against a second backend | `test_flogs`, run as root in a container |
 | auditd detected without systemd | – | Through `/proc`, every 10 s | `test_audit`, `test_web` |
@@ -63,7 +63,8 @@ before setting the maximum.
 
 ## Not verified
 
-- The migration on the real prototype logs: they are readable by root only.
+- The migration run as root, its entries in the web pages, and the overlap of failed ssh
+  logins on real logs: the `auth.log` used had none.
 - `audit.log` from a running auditd, and journald: tested with made-up lines.
 - Packet capture on a real network: only on a container's loopback.
 - Screen readers: axe-core finds a part of WCAG issues, not all.
