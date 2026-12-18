@@ -2,6 +2,12 @@
 
 2026-12-18 09:11
 
+> [!NOTE]
+> For the agent doing the audit: the ADR holds the requirements, but not everything we learned about the prototype:
+>
+> - Its alert code requires an IP address, and the `sudo` alerts don't have one.
+> - nginx must use the new `log_format` before http and https can be told apart.
+
 ## Context
 
 The current prototype was made on-the-fly, without much thought. Now that we have experience using the siem, we want to clearly define its specifications and audit the prototype against them. The siem must match this ADR by the time the refactor's PR is ready for merging.
