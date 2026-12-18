@@ -117,7 +117,8 @@ logs you can read (most need the `adm` group), and packet capture shows as faile
 
 1. Build and copy the binary: `just install user@host:/opt/bin`. It only runs on systems
    with the build machine's glibc version or a newer one: build it on the server's
-   distribution, or an older one.
+   distribution, or an older one. Each GitHub release also carries a prebuilt x86-64 binary,
+   `my_siem-linux-x86_64`: copy it to `/opt/bin/my_siem` and make it executable.
 2. On the server, create the user that runs the webpage. Started as root without it, the
    siem stops with an error rather than serve a page as root:
 

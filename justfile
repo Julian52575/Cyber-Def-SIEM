@@ -96,7 +96,7 @@ install dest: build
 write-version:
     #!/usr/bin/env bash
     v='{{version}}'
-    if ! git tag --points-at HEAD | grep -qx "v$v"; then
+    if ! git tag --points-at HEAD | grep -qxF "$v"; then
         v="$v $(git rev-parse --abbrev-ref HEAD)-$(git rev-parse HEAD)"
     fi
     line="VERSION = \"$v\""
