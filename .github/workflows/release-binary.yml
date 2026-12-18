@@ -1,0 +1,70 @@
+name: release-binary
+
+# Builds the standalone SIEM binary with `just build`, attests its build
+# provenance and attaches it to the GitHub Release.
+#
+#   release published   -> binary attached to that release
+#   workflow_dispatch   -> binary uploaded as a workflow artifact only
+#
+# Verify: gh attestation verify my_siem-linux-x86_64 --repo <owner>/<repo>
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write # attach the binary to the release
+      id-token: write # keyless provenance signing (OIDC)
+      attestations: write
+    env:
+      # The runner's own Python would tie the binary to the runner's recent glibc.
+      UV_PYTHON_PREFERENCE: only-managed
+      BINARY: my_siem-linux-x86_64
+    steps:
+      - uses: step-security/harden-runner@dc2769abcc0fcfbadfc1df54081c1608579ef6b2 # v2.22.2
+        with:
+          egress-policy: audit
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-python # zizmor: ignore[self-repository] -- actionlint rejects `$/`
+
+      - name: Build the binary
+        run: just build
+
+      - name: Check that the binary starts
+        run: |
+          ./dist/my_siem --version
+          mv dist/my_siem "dist/$BINARY"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/${{ env.BINARY }}
+
+      - name: Attach to the release
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$TAG" "dist/$BINARY" --clobber --repo "$GITHUB_REPOSITORY"
+
+      - name: Upload as a workflow artifact
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ env.BINARY }}
+          path: dist/${{ env.BINARY }}
