@@ -26,7 +26,7 @@ To make SAST block merges, add `ci-sast-required` to `required_status_checks` in
 
 ## SonarQube Cloud
 
-Tracks bugs, code smells and duplication over time, with a Quality Gate on new code. It is
+Tracks bugs, code smells, duplication and test coverage over time, with a Quality Gate on new code. It is
 skipped until the `SONARQUBE_TOKEN` secret exists. To set it up:
 
 1. Log in to <https://sonarcloud.io> with GitHub and import this repository.
@@ -37,8 +37,8 @@ skipped until the `SONARQUBE_TOKEN` secret exists. To set it up:
 4. Create a token in SonarQube Cloud, then store it: `gh secret set SONARQUBE_TOKEN`.
 
 Let one run land on `main` before relying on the results of a PR. The result is in the run
-summary and the `sonarqube-results` artifact. Coverage is not sent: SonarQube only imports
-reports, and the workflow does not generate one.
+summary and the `sonarqube-results` artifact. Coverage comes from
+`just check-coverage`, which the workflow runs before the scan.
 
 ## False positives
 

@@ -36,6 +36,10 @@ check-typecheck: write-version
 check-test:
     uv run pytest
 
+# Run the test suite and write its coverage to coverage.xml, which SonarQube reads
+check-coverage: write-version
+    uv run pytest --cov --cov-report=term-missing --cov-report=xml
+
 # Run Semgrep (needs docker) with the rules CI uses; the report is saved in .sast/local/
 check-sast tool="docker":
     @python3 .sast/bin/semgrep.py scan --tool {{tool}}

@@ -184,8 +184,11 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      # SonarQube only imports coverage reports. Until one is generated here and
-      # set in sonar-project.properties, the new-code coverage condition reports 0%.
+      - uses: ./.github/actions/setup-python # zizmor: ignore[self-repository] -- actionlint rejects `$/`
+
+      # SonarQube only imports coverage reports.
+      - name: Measure the test coverage
+        run: just check-coverage
 
       - name: SonarQube scan
         uses: SonarSource/sonarqube-scan-action@70bad232163b09d998ea0707ee80c0ec80798c16 # v8.5.1

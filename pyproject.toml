@@ -17,6 +17,7 @@ dev = [
 	"pytest>=9.2.0",
 	"mypy>=v2.4.1",
 	"httpx>=0.29.0",
+	"pytest-cov>=7.1.0",
 ]
 
 [project.scripts]
@@ -28,3 +29,11 @@ build-backend = "uv_build"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["my_siem"]
+branch = true
+# SonarQube matches the report to the sources by relative path.
+relative_files = true
+# The frontend and the command line are tested as processes of their own.
+patch = ["subprocess"]

@@ -460,6 +460,7 @@ docs/          ADR, audit, server inventory
 | `just check-lint`      | Lint `src` and `tests` with ruff, auto-fixing       |
 | `just check-typecheck` | Type-check `src` with mypy                          |
 | `just check-test`      | Run the pytest suite                                |
+| `just check-coverage`  | Run the tests and write their coverage to `coverage.xml`, for SonarQube |
 | `just check-sast [tool]` | Scan the repo with [Semgrep](#security-scan) (`tool`: `docker` by default, or `podman`) |
 | `just check-sast-report` | Print the last Semgrep report again                |
 | `just set-githooks`    | Use `.githooks/` as the git hooks directory         |
