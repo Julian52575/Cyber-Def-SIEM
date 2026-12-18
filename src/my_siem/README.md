@@ -73,6 +73,8 @@ Pages work without JavaScript, except for the refresh.
 - If the state is lost, everything is read again, and compared to the flogs in the same way.
 - A migrated record and a system log line can describe the same event. They are matched on
   their content (`Claims` in `migrate.py`), and kept once.
+- The prototype read `auth.log` again at each restart. Its ssh records repeated to the
+  microsecond are migrated once.
 - When a write fails, such as on a full disk, the entries wait in memory and reading stops
   until it works again.
 

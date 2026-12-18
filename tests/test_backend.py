@@ -268,6 +268,77 @@ def test_migrating_again_only_takes_what_is_new(siem: Siem) -> None:
     assert len(siem.flogs("ssh")) == 2
 
 
+def test_a_migrated_request_gets_its_status_despite_its_alerts(siem: Siem) -> None:
+    who = {"siem__import__source": "f", "client__address": "1.1.1.1"}
+    prototype(
+        siem,
+        "http",
+        "http.a.jsonl",
+        old("siem.http.request", **who, url__path="/.env"),
+        old("siem.alert.http_suspicious_request", **who),
+        old("siem.alert.http_request_flood", **who),
+        old("siem.http.response", **who, http__response__status_code=404),
+        old("siem.http.request", **who, url__path="/unanswered"),
+        old("siem.alert.http_suspicious_request", **who),
+    )
+    siem.start()
+    assert not siem.flogs("http", "siem.http.reply")
+    assert len(siem.flogs("http", "siem.alert.")) == 3
+    answered, unanswered = siem.flogs("http", "siem.http.request")
+    assert answered["attributes"]["http.response.status_code"] == 404
+    assert "http.response.status_code" not in unanswered["attributes"]
+
+
+@pytest.mark.parametrize("end", ["stop", "crash"])
+def test_a_stop_during_the_migration_keeps_the_counts_right(
+    siem: Siem, monkeypatch: pytest.MonkeyPatch, end: str
+) -> None:
+    monkeypatch.setattr("my_siem.flogs.migrate.BATCH", 2)
+    lines = [
+        old("siem.ssh.login_failure", f"2026-11-27T14:04:0{i}.500000Z", **SSH)
+        for i in range(7)
+    ]
+    prototype(siem, "ssh", "ssh.a.jsonl", *lines)
+    siem.backend = Backend(
+        siem.layout, siem.config, clock=siem.clock, proc=siem.proc.root
+    )
+    siem.backend.step()
+    siem.backend.save()
+    getattr(siem, end)()
+    backend = siem.start()
+    assert len(siem.flogs("ssh", "login_failure")) == 7
+    [day] = backend.state.counts["ssh"].to_json(siem.clock.now)["day"].values()
+    assert day["siem.ssh.login_failure"] == 7
+
+
+def test_ssh_entries_the_prototype_read_twice_are_migrated_once(siem: Siem) -> None:
+    exact = old("siem.ssh.login_success", "2026-11-27T14:04:05.123456Z", **SSH)
+    # Nothing tells a repeated line from another event within the same second.
+    coarse = old("siem.ssh.login_failure", **SSH)
+    prototype(siem, "ssh", "ssh.a.jsonl", exact, exact, coarse, coarse)
+    siem.start()
+    assert len(siem.flogs("ssh", "login_success")) == 1
+    assert len(siem.flogs("ssh", "login_failure")) == 2
+    siem.stop()
+    prototype(siem, "ssh", "ssh.b.jsonl", exact)
+    siem.start()
+    assert len(siem.flogs("ssh", "login_success")) == 1
+
+
+def test_a_migrated_logout_has_the_event_of_its_login(siem: Siem) -> None:
+    login = old("siem.ssh.login_success", **SSH, process__pid=7)
+    later = "2026-11-27T14:05:05.000000Z"
+    logout = old("siem.ssh.logout", later, **SSH, process__pid=19)
+    prototype(siem, "ssh", "ssh.a.jsonl", login)
+    siem.start()
+    siem.stop()
+    prototype(siem, "ssh", "ssh.b.jsonl", logout)
+    siem.start()
+    events = [r["attributes"][EVENT_ID] for r in siem.flogs("ssh")]
+    assert len(events) == 2
+    assert len(set(events)) == 1
+
+
 def test_entries_both_have_are_kept_once_whoever_comes_first(siem: Siem) -> None:
     at = NOW - 86400
     line = syslog(at, "sshd[7]", LOGIN)

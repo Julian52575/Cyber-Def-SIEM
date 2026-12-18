@@ -23,7 +23,7 @@ from my_siem.config import AUTO, JOURNALD, LISTEN_ADDRESS, Config, Layout, to_js
 from my_siem.detect import Detector
 from my_siem.entry import Entry
 from my_siem.flogs.files import MB, SETTLE, FlogStore, list_flogs, read_raw
-from my_siem.flogs.migrate import Claims, migrate
+from my_siem.flogs.migrate import Batch, Claims, migrate
 from my_siem.flogs.record import (
     ALERT,
     PID,
@@ -143,7 +143,7 @@ class Backend:
         self._seen = self._written_since_save()
         self._warm_up()
         self._batch: defaultdict[str, list[Record]] = defaultdict(list)
-        self._migration: Iterator[list[tuple[str, Entry]]] | None = migrate(
+        self._migration: Iterator[Batch] | None = migrate(
             layout.prototype_logs, self.state.migration.setdefault("files", {})
         )
         # Only a siem that already read the logs can have what the prototype has.
@@ -327,13 +327,13 @@ class Backend:
         self._periodic(more)
         return more
 
-    def _migrate(self, batches: Iterator[list[tuple[str, Entry]]]) -> None:
+    def _migrate(self, batches: Iterator[Batch]) -> None:
         migration = self.state.migration
         batch = next(batches, None)
         if batch is None:
             self._migration = self._own = None
             return  # the sources were waiting for it
-        for position, entry in batch:
+        for position, entry in batch.entries:
             metric, r = entry
             if (
                 self._own is not None
@@ -344,6 +344,8 @@ class Backend:
             r["attributes"][POSITION] = position
             migration["until"] = max(migration.get("until", 0.0), at_of(r))
             self._keep(entry)
+        # Saved together with the counts of these entries.
+        migration["files"][batch.stem] = batch.read
 
     def _read_feed(self, feed: _Feed) -> bool:
         """Whether there is more to read from it right now."""

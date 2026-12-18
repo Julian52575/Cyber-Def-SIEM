@@ -7,9 +7,10 @@ each file was read, so running the migration again converts only what is new.
 import json
 import re
 from collections import Counter, defaultdict
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
+from hashlib import blake2b
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from my_siem.alerts import ALERTS, otel_severity
 from my_siem.clock import HOUR, hour_start
@@ -79,7 +80,37 @@ def prototype_files(root: Path) -> list[tuple[str, str, Path]]:
     return [(command, stem, p) for (command, stem), p in found.items()]
 
 
-def convert(command: str, old: Record, connections: SshConnections) -> Entry | None:
+class _Logins:
+    """What an ssh entry depends on: the ones before it, in every ssh file."""
+
+    def __init__(self) -> None:
+        self._connections = SshConnections()
+        self._open: dict[tuple[Any, ...], str] = {}
+        self._lines: set[bytes] = set()
+
+    def is_repeated(self, line: bytes, record: Record) -> bool:
+        """The prototype read auth.log again when it restarted."""
+        if at_of(record).is_integer():
+            return False  # without microseconds, two events can look the same
+        key = blake2b(line, digest_size=16).digest()
+        if key in self._lines:
+            return True
+        self._lines.add(key)
+        return False
+
+    def event(self, name: str, a: Mapping[str, Any], at: float) -> str:
+        user, ip, port = a.get(USER, ""), a.get(CLIENT_IP, ""), a.get(CLIENT_PORT, 0)
+        key = (user, ip, port)
+        # The prototype logged a logout under the PID of another sshd process.
+        if name == "siem.ssh.logout" and key in self._open:
+            return self._open.pop(key)
+        event = self._connections.seen(a.get(PID, 0), user, ip, port, at).event
+        if name == "siem.ssh.login_success":
+            self._open[key] = event
+        return event
+
+
+def convert(command: str, old: Record, logins: _Logins) -> Entry | None:
     """The flog of a prototype record, or None for its own messages (started...)."""
     name: str = old["event_name"]
     a: dict[str, Any] = dict(old.get("attributes") or {})
@@ -90,13 +121,7 @@ def convert(command: str, old: Record, connections: SshConnections) -> Entry | N
     if name.startswith(ALERT):
         return _convert_alert(name.removeprefix(ALERT), new)
     if name in _LOGINS:
-        a[EVENT_ID] = connections.seen(
-            a.get(PID, 0),
-            a.get(USER, ""),
-            a.get(CLIENT_IP, ""),
-            a.get(CLIENT_PORT, 0),
-            at_of(old),
-        ).event
+        a[EVENT_ID] = logins.event(name, a, at_of(old))
         return Entry("ssh", _clean(new))
     if command == "http" and IMPORTED in a:
         if name == "siem.http.response":
@@ -137,81 +162,122 @@ def _clean(r: Record) -> Record:
     return {**{k: r.get(k) for k in keys}, "attributes": r["attributes"]}
 
 
-def _is_reply_to(request: Record, reply: Record) -> bool:
+def _same_moment(request: Record, r: Record) -> bool:
     return bool(
-        reply["event_name"] == "siem.http.reply"
-        and request["timestamp"] == reply["timestamp"]
-        and request["attributes"].get(CLIENT_IP) == reply["attributes"].get(CLIENT_IP)
+        request["timestamp"] == r["timestamp"]
+        and request["attributes"].get(CLIENT_IP) == r["attributes"].get(CLIENT_IP)
     )
 
 
+def _is_reply_to(request: Record, r: Record) -> bool:
+    return r["event_name"] == "siem.http.reply" and _same_moment(request, r)
+
+
 class _Replies:
-    """Holds an imported request until its reply, which the prototype logged apart."""
+    """Holds an imported request until its reply, which the prototype logged apart.
+
+    The alerts the request raised may come between the two.
+    """
 
     def __init__(self) -> None:
-        self.waiting: tuple[str, Entry] | None = None
+        self._held: list[tuple[str, Entry]] = []
+
+    @property
+    def waiting(self) -> bool:
+        return bool(self._held)
 
     def add(self, position: str, entry: Entry | None) -> list[tuple[str, Entry]]:
         """What is complete once `entry` was read."""
-        ready = self.flush()
         if entry is None:
-            return ready
-        if ready and _is_reply_to(ready[0][1].record, entry.record):
-            key = "http.response.status_code"
-            status = entry.record["attributes"].get(key)
-            ready[0][1].record["attributes"][key] = status
-            return ready
-        if entry.record["event_name"] == HTTP_REQUEST:
-            self.waiting = (position, entry)
+            return self.flush()
+        r = entry.record
+        if self._held:
+            request = self._held[0][1].record
+            if _is_reply_to(request, r):
+                key = "http.response.status_code"
+                request["attributes"][key] = r["attributes"].get(key)
+                return self.flush()
+            if r["event_name"].startswith(ALERT) and _same_moment(request, r):
+                self._held.append((position, entry))
+                return []
+        ready = self.flush()
+        if r["event_name"] == HTTP_REQUEST:
+            self._held = [(position, entry)]
             return ready
         return [*ready, (position, entry)]
 
     def flush(self) -> list[tuple[str, Entry]]:
-        ready = [] if self.waiting is None else [self.waiting]
-        self.waiting = None
+        ready, self._held = self._held, []
         return ready
 
 
-def migrate(
-    root: Path, files: dict[str, list[int]]
-) -> Iterator[list[tuple[str, Entry]]]:
-    """Batches of (position, entry). `files` maps each file to [offset, size] as read so
-    far, and is up to date with the batches already handled when the next one is asked."""
-    connections = SshConnections()
-    for command, stem, path in prototype_files(root):
-        yield from _migrate_file(command, stem, path, files, connections)
+class Batch(NamedTuple):
+    entries: list[tuple[str, Entry]]
+    stem: str
+    # [offset, size] of the file, to be saved once the entries are handled.
+    read: list[int]
+
+
+def migrate(root: Path, files: Mapping[str, list[int]]) -> Iterator[Batch]:
+    """What `files`, the `read` of each file's last batch, does not cover yet."""
+    logins = _Logins()
+    found = prototype_files(root)
+    ssh = [(stem, path) for command, stem, path in found if command == "ssh"]
+    if any(_is_new(stem, path, files) for stem, path in ssh):
+        for stem, path in ssh:
+            _learn(path, files.get(stem, [0, -1])[0], logins)
+    for command, stem, path in found:
+        if _is_new(stem, path, files):
+            yield from _migrate_file(command, stem, path, files, logins)
+
+
+def _is_new(stem: str, path: Path, files: Mapping[str, list[int]]) -> bool:
+    return stem not in files or files[stem][1] != path.stat().st_size
+
+
+def _learn(path: Path, until: int, logins: _Logins) -> None:
+    """Take over what an earlier run read of an ssh file, up to `until`."""
+    offset = 0
+    for line in read_raw(path):
+        if offset >= until:
+            return
+        offset += len(line)
+        _read("ssh", line, logins)
+
+
+def _read(command: str, line: bytes, logins: _Logins) -> Entry | None:
+    """The entry of a line, or None for one that is not migrated."""
+    try:
+        record = json.loads(line)
+        if not record.get("event_name"):
+            return None
+        if command == "ssh" and logins.is_repeated(line, record):
+            return None
+        return convert(command, record, logins)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None  # a line cut short by a crash
 
 
 def _migrate_file(
     command: str,
     stem: str,
     path: Path,
-    files: dict[str, list[int]],
-    connections: SshConnections,
-) -> Iterator[list[tuple[str, Entry]]]:
+    files: Mapping[str, list[int]],
+    logins: _Logins,
+) -> Iterator[Batch]:
     size = path.stat().st_size
-    offset, seen_size = files.get(stem, [0, -1])
-    if size == seen_size:
-        return
+    offset = files.get(stem, [0, -1])[0]
     batch: list[tuple[str, Entry]] = []
     replies = _Replies()
     for line in read_raw(path, offset):
         position = f"{stem}:{offset}"
         offset += len(line)
-        try:
-            record = json.loads(line)
-            named = record.get("event_name")
-            entry = convert(command, record, connections) if named else None
-        except (ValueError, KeyError, TypeError, AttributeError):
-            continue  # a line cut short by a crash
-        batch += replies.add(position, entry)
+        batch += replies.add(position, _read(command, line, logins))
         # Not with a request waiting: it would be lost if the siem stopped here.
-        if len(batch) >= BATCH and replies.waiting is None:
-            yield batch
-            files[stem] = [offset, -1]
+        if len(batch) >= BATCH and not replies.waiting:
+            yield Batch(batch, stem, [offset, -1])
             batch = []
-    yield batch + replies.flush()
-    files[stem] = [offset, size]
+    yield Batch(batch + replies.flush(), stem, [offset, size])
 
 
 def content(r: Record) -> tuple[Any, ...]:
