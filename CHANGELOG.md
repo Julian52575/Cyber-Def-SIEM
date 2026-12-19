@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.0.1](https://github.com/Julian52575/Cyber-Def-SIEM/compare/my_siem-1.0.0...my_siem-1.0.1) (2026-12-19)
+
+
+### Documentation
+
+* document bastion security hardening and firewall rules ([#9](https://github.com/Julian52575/Cyber-Def-SIEM/issues/9)) ([1885a3e](https://github.com/Julian52575/Cyber-Def-SIEM/commit/1885a3ea1960e6452f9590d0720343b00da85be9))
+
 ## [1.0.0](https://github.com/Julian52575/Cyber-Def-SIEM/compare/my_siem-0.1.0...my_siem-1.0.0) (2026-12-18)
 
 
